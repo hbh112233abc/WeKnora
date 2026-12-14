@@ -37,6 +37,12 @@ export interface SyncItemError {
   message?: string
 }
 
+export interface SyncDeletedItem {
+  external_id?: string
+  source_resource_id?: string
+  title?: string
+}
+
 export interface SyncResultDetail {
   total?: number
   created?: number
@@ -46,6 +52,8 @@ export interface SyncResultDetail {
   failed?: number
   /** Per-item failure samples (capped); localised in the sync-log drawer. */
   errors?: SyncItemError[]
+  /** Per-item source-deletion samples (capped); shown in the sync-log drawer. */
+  deleted_items?: SyncDeletedItem[]
 }
 
 export interface SyncLog {
@@ -82,6 +90,8 @@ export interface Resource {
   url: string
   parent_id?: string
   has_children?: boolean
+  /** Connector-specific hints, e.g. Confluence Cloud's top-level-container limitation. */
+  metadata?: Record<string, any>
 }
 
 // --- API calls ---
@@ -114,7 +124,7 @@ export function validateConnection(id: string) {
   return post(`/api/v1/datasource/${id}/validate`, {})
 }
 
-// Validate credentials without persisting (for "Test Connection" during creation)
+// Validate credentials without persisting (during creation or credential replacement).
 export function validateCredentials(type: string, credentials: Record<string, any>) {
   return post('/api/v1/datasource/validate-credentials', { type, credentials })
 }

@@ -1,8 +1,11 @@
 /** Matches backend types.KnowledgeProcessOverrides (snake_case JSON). */
 
+import type { ImageActionsConfig } from '@/api/knowledge-base'
+
 export interface ParserEngineRule {
   file_types: string[]
   engine: string
+  xlsx_first_row_as_header?: boolean
 }
 
 export interface ChunkingConfigOverride {
@@ -33,6 +36,7 @@ export interface ASRConfigOverride {
 }
 
 export interface QuestionGenerationConfigOverride {
+  model_id?: string
   enabled?: boolean
   question_count?: number
   custom_instructions?: string
@@ -59,6 +63,7 @@ export interface ExtractConfigOverride {
 }
 
 export interface KnowledgeProcessOverrides {
+  summary_enabled?: boolean
   parser_engine_rules?: ParserEngineRule[]
   chunking_config?: ChunkingConfigOverride
   enable_multimodel?: boolean
@@ -67,5 +72,18 @@ export interface KnowledgeProcessOverrides {
   question_generation_config?: QuestionGenerationConfigOverride
   graph_enabled?: boolean
   extract_config?: ExtractConfigOverride
+  // Per-upload override of the knowledge base's attribute-observed image
+  // pipeline switch.
+  image_attrs_enabled?: boolean
+  // Per-upload override of the image pipeline and every setting it declares.
+  // The pair travels as one unit; when image_pipeline is set the backend also
+  // derives image_attrs_enabled from it.
+  image_pipeline?: string
+  image_pipeline_params?: Record<string, unknown>
+  // Controls indexing for this document, without changing KB retrieval.
+  image_vector_enabled?: boolean
+  // Per-task attribute -> work table; merged per action key on top of the
+  // knowledge base's table.
+  image_actions?: ImageActionsConfig
   parser_engine_overrides?: Record<string, string>
 }

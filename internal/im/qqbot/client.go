@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Tencent/WeKnora/internal/im"
 	secutils "github.com/Tencent/WeKnora/internal/utils"
 )
 
@@ -123,10 +124,10 @@ func (c *Client) SendGroupMessage(ctx context.Context, groupOpenID, content, msg
 
 func (c *Client) sendText(ctx context.Context, path, content, msgID string) error {
 	body := sendMessageRequest{
-		Content: content,
-		MsgType: 0,
-		MsgID:   msgID,
-		MsgSeq:  1,
+		MsgType:  2,
+		Markdown: &markdownMessage{Content: content},
+		MsgID:    msgID,
+		MsgSeq:   1,
 	}
 	return c.doJSON(ctx, http.MethodPost, c.apiBaseURL+path, body, nil)
 }
@@ -168,7 +169,7 @@ func (c *Client) doJSON(ctx context.Context, method, url string, body any, out a
 	if out == nil {
 		return nil
 	}
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+	if err := im.DecodeIMResponse(resp.Body, out); err != nil {
 		return fmt.Errorf("decode qqbot response: %w", err)
 	}
 	return nil

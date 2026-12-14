@@ -30,24 +30,34 @@
           </div>
         </div>
         <div class="setting-control">
-          <t-select
-            :value="getEngineForGroup(group.extensions) || undefined"
-            @change="(val: string) => handleEngineChange(group.extensions, val)"
-            :style="embedded ? undefined : { width: '280px' }"
-            :class="{ 'parser-engine-select--embedded': embedded }"
-            :status="hasAvailableEngine(group.extensions) ? 'default' : 'warning'"
-            :placeholder="$t('kbSettings.parser.noEngine')"
-            :popup-props="{ overlayInnerStyle: { maxHeight: '240px' } }"
-          >
-            <t-option
-              v-for="opt in getEngineOptions(group.extensions)"
-              :key="opt.value"
-              :value="opt.value"
-              :label="opt.selectLabel"
-            />
-          </t-select>
-          <div v-if="!hasAvailableEngine(group.extensions)" class="no-engine-warning">
-            <a class="go-settings" @click.prevent="goToParserSettings">{{ $t('kbSettings.parser.goConfig') }}</a>
+          <div class="parser-control-stack">
+            <t-select
+              :value="getEngineForGroup(group.extensions) || undefined"
+              @change="(val: string) => handleEngineChange(group.extensions, val)"
+              :style="embedded ? undefined : { width: '280px' }"
+              :class="{ 'parser-engine-select--embedded': embedded }"
+              :status="hasAvailableEngine(group.extensions) ? 'default' : 'warning'"
+              :placeholder="$t('kbSettings.parser.noEngine')"
+              :popup-props="{ overlayInnerStyle: { maxHeight: '240px' } }"
+            >
+              <t-option
+                v-for="opt in getEngineOptions(group.extensions)"
+                :key="opt.value"
+                :value="opt.value"
+                :label="opt.selectLabel"
+              />
+            </t-select>
+            <t-checkbox
+              v-if="group.extensions.includes('xlsx') && getEngineForGroup(group.extensions) === 'builtin'"
+              class="xlsx-header-option"
+              :checked="getXLSXFirstRowAsHeader(group.extensions)"
+              @change="(checked: boolean) => handleXLSXFirstRowAsHeaderChange(group.extensions, checked)"
+            >
+              {{ $t('kbSettings.parser.xlsxFirstRowAsHeader') }}
+            </t-checkbox>
+            <div v-if="!hasAvailableEngine(group.extensions)" class="no-engine-warning">
+              <a class="go-settings" @click.prevent="goToParserSettings">{{ $t('kbSettings.parser.goConfig') }}</a>
+            </div>
           </div>
         </div>
       </div>
@@ -75,6 +85,7 @@ function getEngineDisplayName(engineName: string): string {
 export interface ParserEngineRule {
   file_types: string[]
   engine: string
+  xlsx_first_row_as_header?: boolean
 }
 
 interface EngineOption {
@@ -126,9 +137,9 @@ const fileTypeGroups = computed(() => {
   const groups: { key: string; label: string; icon: string; extensions: string[] }[] = []
 
   const pdfExts = ['pdf'].filter(e => ft.has(e))
-  const officeExts = ['docx', 'doc'].filter(e => ft.has(e))
-  const pptExts = ['pptx', 'ppt'].filter(e => ft.has(e))
-  const excelExts = ['xlsx', 'xls'].filter(e => ft.has(e))
+  const officeExts = ['docx', 'doc', 'wps'].filter(e => ft.has(e))
+  const pptExts = ['pptx', 'ppt', 'dps'].filter(e => ft.has(e))
+  const excelExts = ['xlsx', 'xls', 'et'].filter(e => ft.has(e))
   const ebookExts = ['epub'].filter(e => ft.has(e))
   const webArchiveExts = ['mhtml'].filter(e => ft.has(e))
   const csvExts = ['csv'].filter(e => ft.has(e))
@@ -188,7 +199,7 @@ function getEngineOptions(extensions: string[]): EngineOption[] {
       })
     }
   }
-  const defaultName = raw.find(e => e.available)?.name ?? ''
+  const defaultName = pickDefaultEngineName(raw, extensions)
   return raw
     .filter(e => e.available)
     .map(e => ({
@@ -196,6 +207,54 @@ function getEngineOptions(extensions: string[]): EngineOption[] {
       selectLabel: buildOptionLabel(e.name, defaultName !== '' && e.name === defaultName),
       isDefault: defaultName !== '' && e.name === defaultName,
     }))
+}
+
+// The "(default)" badge has to name the engine ingestion will actually pick, so
+// it is computed from the backend routing rather than from availability order:
+//   preferAnydocWhenAvailable in internal/infrastructure/docparser/engines.go
+//   simpleFormats in internal/infrastructure/docparser/builtin_converter.go
+//   defaultParserEngineByType in internal/types/knowledgebase.go
+// DefaultParserEngine returns "" when nothing is pinned for a type, which sends
+// simple formats to the Go reader and everything else to docreader builtin.
+const simpleFileTypes = new Set([
+  'md', 'markdown', 'txt', 'text', 'csv', 'json',
+  'jpg', 'jpeg', 'png', 'gif', 'bmp', 'tiff', 'webp',
+  'mp3', 'wav', 'm4a', 'flac', 'ogg',
+])
+
+// anydoc has no document model for PDF, so the backend never defaults to it.
+const noAnydocFileTypes = new Set(['pdf'])
+
+const pinnedEngineByFileType: Record<string, string> = {
+  ppt: 'markitdown',
+  pptx: 'markitdown',
+  dps: 'markitdown',
+}
+
+function defaultEngineForFileType(
+  engines: { name: string; available: boolean; fileTypes: string[] }[],
+  ext: string,
+): string {
+  const usable = (name: string) =>
+    engines.some(e => e.available && e.name === name && e.fileTypes.includes(ext))
+  if (!simpleFileTypes.has(ext) && !noAnydocFileTypes.has(ext) && usable('anydoc')) {
+    return 'anydoc'
+  }
+  const pinned = pinnedEngineByFileType[ext]
+  if (pinned && usable(pinned)) return pinned
+  const unpinned = simpleFileTypes.has(ext) ? 'simple' : 'builtin'
+  return usable(unpinned) ? unpinned : ''
+}
+
+function pickDefaultEngineName(
+  engines: { name: string; available: boolean; fileTypes: string[] }[],
+  extensions: string[],
+): string {
+  const perFileType = extensions.map(ext => defaultEngineForFileType(engines, ext))
+  const first = perFileType[0] ?? ''
+  // One dropdown serves the whole group, so only badge a default when every
+  // member of the group routes to the same engine.
+  return perFileType.every(name => name === first) ? first : ''
 }
 
 function hasAvailableEngine(extensions: string[]): boolean {
@@ -216,15 +275,54 @@ function getEngineForGroup(extensions: string[]): string {
   return getDefaultEngine(extensions)
 }
 
+function ruleFileTypesForEngine(extensions: string[], engine: string): string[] {
+  const info = parserEngines.value.find(e => e.Name === engine)
+  if (!info?.FileTypes?.length) return [...extensions]
+  const supported = extensions.filter(ext => info.FileTypes.includes(ext))
+  return supported.length > 0 ? supported : [...extensions]
+}
+
 function handleEngineChange(extensions: string[], engine: string) {
-  const otherRules = localEngineRules.value.filter(
-    r => !r.file_types.some(ft => extensions.includes(ft))
-  )
+  const currentRule = getRuleForGroup(extensions)
+  const covered = engine ? ruleFileTypesForEngine(extensions, engine) : [...extensions]
+  const otherRules: ParserEngineRule[] = []
+  for (const r of localEngineRules.value) {
+    const kept = r.file_types.filter(ft => !covered.includes(ft))
+    if (kept.length > 0) {
+      otherRules.push({ ...r, file_types: kept })
+    }
+  }
   if (engine) {
-    otherRules.push({ file_types: [...extensions], engine })
+    otherRules.push({
+      file_types: covered,
+      engine,
+      ...(currentRule?.xlsx_first_row_as_header !== undefined
+        ? { xlsx_first_row_as_header: currentRule.xlsx_first_row_as_header }
+        : {}),
+    })
   }
   localEngineRules.value = otherRules
   emit('update:parserEngineRules', buildCompleteRules())
+}
+
+function getRuleForGroup(extensions: string[]): ParserEngineRule | undefined {
+  return localEngineRules.value.find(
+    rule => rule.file_types.some(fileType => extensions.includes(fileType))
+  )
+}
+
+function getXLSXFirstRowAsHeader(extensions: string[]): boolean {
+  return getRuleForGroup(extensions)?.xlsx_first_row_as_header === true
+}
+
+function handleXLSXFirstRowAsHeaderChange(extensions: string[], checked: boolean) {
+  const rules = buildCompleteRules()
+  const rule = rules.find(item => item.file_types.some(fileType => extensions.includes(fileType)))
+  if (!rule) return
+
+  rule.xlsx_first_row_as_header = checked
+  localEngineRules.value = rules
+  emit('update:parserEngineRules', rules)
 }
 
 function buildCompleteRules(): ParserEngineRule[] {
@@ -232,7 +330,24 @@ function buildCompleteRules(): ParserEngineRule[] {
   for (const group of fileTypeGroups.value) {
     const engine = getEngineForGroup(group.extensions)
     if (engine) {
-      rules.push({ file_types: [...group.extensions], engine })
+      const currentRule = getRuleForGroup(group.extensions)
+      const covered = ruleFileTypesForEngine(group.extensions, engine)
+      rules.push({
+        file_types: covered,
+        engine,
+        ...(currentRule?.xlsx_first_row_as_header !== undefined
+          ? { xlsx_first_row_as_header: currentRule.xlsx_first_row_as_header }
+          : {}),
+      })
+      const uncovered = group.extensions.filter(ext => !covered.includes(ext))
+      if (uncovered.length > 0) {
+        for (const existing of localEngineRules.value) {
+          const kept = existing.file_types.filter(ft => uncovered.includes(ft))
+          if (kept.length > 0) {
+            rules.push({ ...existing, file_types: kept })
+          }
+        }
+      }
     }
   }
   return rules
@@ -251,19 +366,11 @@ async function loadEngines(force = false) {
     parserEngines.value = []
   } finally {
     loading.value = false
-    ensureCompleteRules()
   }
 }
 
-function ensureCompleteRules() {
-  if (!parserEngines.value.length) return
-  const complete = buildCompleteRules()
-  if (complete.length && complete.length > localEngineRules.value.length) {
-    localEngineRules.value = complete
-    emit('update:parserEngineRules', complete)
-  }
-}
-
+// Missing rules display getDefaultEngine() without turning a read-only visit
+// into a form edit. Only explicit user changes emit the completed rules.
 onMounted(loadEngines)
 
 const { showSettingsModal } = storeToRefs(uiStore)
@@ -287,14 +394,14 @@ watch(() => props.parserEngineRules, (v) => {
   margin-bottom: 20px;
 
   h2 {
-    font-size: 20px;
+    font-size: var(--app-text-3xl);
     font-weight: 600;
     color: var(--td-text-color-primary);
     margin: 0 0 6px 0;
   }
 
   .section-description {
-    font-size: 14px;
+    font-size: var(--app-text-base);
     color: var(--td-text-color-secondary);
     margin: 0;
     line-height: 1.5;
@@ -343,13 +450,13 @@ watch(() => props.parserEngineRules, (v) => {
   }
 
   .group-icon {
-    font-size: 18px;
+    font-size: var(--app-text-2xl);
     color: var(--td-text-color-secondary);
     flex-shrink: 0;
   }
 
   label {
-    font-size: 15px;
+    font-size: var(--app-text-lg);
     font-weight: 500;
     color: var(--td-text-color-primary);
     display: block;
@@ -365,17 +472,17 @@ watch(() => props.parserEngineRules, (v) => {
 
   .ext-tag {
     display: inline-block;
-    font-size: 12px;
+    font-size: var(--app-text-sm);
     line-height: 1;
     color: var(--td-text-color-secondary);
     background: var(--td-bg-color-secondarycontainer);
     padding: 3px 8px;
-    border-radius: 4px;
+    border-radius: var(--app-radius-xs);
     font-family: var(--app-font-family-mono);
   }
 
   .desc {
-    font-size: 13px;
+    font-size: var(--app-text-md);
     color: var(--td-text-color-secondary);
     margin: 0;
     line-height: 1.5;
@@ -390,12 +497,35 @@ watch(() => props.parserEngineRules, (v) => {
   align-items: flex-end;
 }
 
+.parser-control-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+  width: 280px;
+}
+
+.xlsx-header-option {
+  align-self: stretch;
+
+  :deep(.t-checkbox) {
+    align-items: flex-start;
+  }
+
+  :deep(.t-checkbox__label) {
+    font-size: var(--app-text-sm);
+    line-height: 1.5;
+    text-align: left;
+    white-space: normal;
+  }
+}
+
 .no-engine-warning {
   display: flex;
   align-items: center;
   gap: 4px;
   margin-top: 8px;
-  font-size: 12px;
+  font-size: var(--app-text-sm);
   color: var(--td-warning-color);
   line-height: 1.4;
 
@@ -415,8 +545,8 @@ watch(() => props.parserEngineRules, (v) => {
 .kb-parser-settings--embedded {
   .settings-group {
     border: 1px solid var(--td-component-stroke);
-    border-radius: 8px;
-    background: var(--td-bg-color-secondarycontainer, #f8f9fb);
+    border-radius: var(--app-radius-md);
+    background: var(--td-bg-color-secondarycontainer);
     overflow: hidden;
   }
 
@@ -425,7 +555,7 @@ watch(() => props.parserEngineRules, (v) => {
     align-items: center;
     gap: 16px;
     padding: 10px 14px;
-    background: var(--td-bg-color-container, #fff);
+    background: var(--td-bg-color-container);
     border-bottom: 1px solid var(--td-component-stroke);
 
     &:last-child {
@@ -447,8 +577,12 @@ watch(() => props.parserEngineRules, (v) => {
     align-items: stretch;
   }
 
+  .parser-control-stack {
+    width: 100%;
+  }
+
   .group-label {
-    font-size: 13px;
+    font-size: var(--app-text-md);
     font-weight: 500;
     margin-bottom: 4px;
   }
@@ -459,7 +593,7 @@ watch(() => props.parserEngineRules, (v) => {
   }
 
   .ext-tag {
-    font-size: 11px;
+    font-size: var(--app-text-xs);
     padding: 2px 6px;
   }
 

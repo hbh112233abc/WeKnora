@@ -27,7 +27,7 @@ type fakeListSvc struct {
 	gotBefore *time.Time
 }
 
-func (s *fakeListSvc) LoadMessages(_ context.Context, sessionID string, limit int, before *time.Time) ([]sdk.Message, error) {
+func (s *fakeListSvc) LoadMessages(_ context.Context, sessionID string, limit int, before *time.Time, opts ...sdk.ResourceURLOptions) ([]sdk.Message, error) {
 	s.gotSessID, s.gotLimit, s.gotBefore = sessionID, limit, before
 	return s.items, s.err
 }
@@ -116,4 +116,14 @@ func TestRunList_NoHasMoreEvenWhenLimitFilled(t *testing.T) {
 	svc := &fakeListSvc{items: items}
 	require.NoError(t, runList(context.Background(), opts, jsonOpts(), svc))
 	assert.NotContains(t, out.String(), `"has_more"`)
+}
+
+func TestMessageLimitsMatchServer(t *testing.T) {
+	for _, limit := range []int{200, 201} {
+		listErr := validateListOpts(&ListOptions{Limit: limit})
+		searchErr := validateSearchOpts(&SearchOptions{Query: "return", Limit: limit})
+		if (listErr != nil) != (limit > 200) || (searchErr != nil) != (limit > 200) {
+			t.Errorf("limit %d: %v, %v", limit, listErr, searchErr)
+		}
+	}
 }

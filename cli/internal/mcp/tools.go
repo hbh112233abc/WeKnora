@@ -8,6 +8,7 @@ import (
 	"io"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -86,18 +87,23 @@ type knowledgeService interface {
 	ListKnowledgeWithFilter(ctx context.Context, kbID string, page, pageSize int, filter sdk.KnowledgeListFilter) ([]sdk.Knowledge, int64, error)
 	GetKnowledge(ctx context.Context, knowledgeID string) (*sdk.Knowledge, error)
 	OpenKnowledgeFile(ctx context.Context, knowledgeID string) (string, io.ReadCloser, error)
-	HybridSearch(ctx context.Context, kbID string, params *sdk.SearchParams) ([]*sdk.SearchResult, error)
+	HybridSearch(
+		ctx context.Context,
+		kbID string,
+		params *sdk.SearchParams,
+		opts ...sdk.ResourceURLOptions,
+	) ([]*sdk.SearchResult, error)
 }
 
 type chatService interface {
 	CreateSession(ctx context.Context, req *sdk.CreateSessionRequest) (*sdk.Session, error)
-	KnowledgeQAStream(ctx context.Context, sessionID string, req *sdk.KnowledgeQARequest, cb func(*sdk.StreamResponse) error) error
+	KnowledgeQAStream(ctx context.Context, sessionID string, req *sdk.KnowledgeQARequest, cb func(*sdk.StreamResponse) error, opts ...sdk.ResourceURLOptions) error
 }
 
 type agentService interface {
 	ListAgents(ctx context.Context) ([]sdk.Agent, error)
 	GetAgent(ctx context.Context, agentID string) (*sdk.Agent, error)
-	AgentQAStreamWithRequest(ctx context.Context, sessionID string, req *sdk.AgentQARequest, cb sdk.AgentEventCallback) error
+	AgentQAStreamWithRequest(ctx context.Context, sessionID string, req *sdk.AgentQARequest, cb sdk.AgentEventCallback, opts ...sdk.ResourceURLOptions) error
 }
 
 // chunkListService is the narrow surface chunk_list depends on. Kept
@@ -114,7 +120,7 @@ type chunkListService interface {
 // four domain interfaces - also satisfies it.
 type sessionAskService interface {
 	CreateSession(ctx context.Context, req *sdk.CreateSessionRequest) (*sdk.Session, error)
-	AgentQAStreamWithRequest(ctx context.Context, sessionID string, req *sdk.AgentQARequest, cb sdk.AgentEventCallback) error
+	AgentQAStreamWithRequest(ctx context.Context, sessionID string, req *sdk.AgentQARequest, cb sdk.AgentEventCallback, opts ...sdk.ResourceURLOptions) error
 }
 
 // registerTools wires the curated 10 tools onto server. Adding a tool here
@@ -321,8 +327,8 @@ type docDownloadOutput struct {
 	DocID    string `json:"doc_id"`
 	FileName string `json:"file_name"`
 	Bytes    int    `json:"bytes"`
-	// Content is the file contents (UTF-8 if text, base64 if the SDK
-	// reports a binary-looking blob). For binary, agents should decode
+	// Content is the file contents (UTF-8 if text, base64 for invalid
+	// UTF-8 or a binary-looking blob). For base64, agents should decode
 	// before consuming.
 	Content  string `json:"content"`
 	IsBase64 bool   `json:"is_base64"`
@@ -336,8 +342,10 @@ const maxDocDownloadBytes = 1 << 20
 
 func addDocDownload(server *mcpsdk.Server, svc knowledgeService) {
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
-		Name:        "doc_download",
-		Description: "Download a document's raw bytes by ID. Capped at 1 MiB per call - for larger documents, use search_chunks to find the relevant excerpts. is_base64 reports whether content was base64-encoded (heuristic: presence of NUL byte in the first 512 bytes).",
+		Name: "doc_download",
+		Description: "Download a document's raw bytes by ID. Capped at 1 MiB per call - for larger documents, " +
+			"use search_chunks to find the relevant excerpts. is_base64 reports whether content was " +
+			"base64-encoded (invalid UTF-8 or presence of NUL byte in the first 512 bytes).",
 		Annotations: &mcpsdk.ToolAnnotations{
 			Title:           "Download Document",
 			DestructiveHint: bptr(false),
@@ -684,11 +692,13 @@ func addChunkList(server *mcpsdk.Server, svc chunkListService) {
 	})
 }
 
-// encodeDownload returns (content, isBase64). Heuristic: if the first 512
-// bytes contain a NUL, treat as binary. Otherwise it's UTF-8-ish text.
-// Matches what /usr/bin/file's "binary" heuristic does at a coarse level -
-// good enough to spare an agent from base64-decoding obvious text.
+// encodeDownload returns (content, isBase64). Invalid UTF-8 must be encoded
+// to preserve bytes through JSON serialization. Valid UTF-8 containing a
+// NUL in the first 512 bytes also uses base64 for binary-looking content.
 func encodeDownload(buf []byte) (string, bool) {
+	if !utf8.Valid(buf) {
+		return base64.StdEncoding.EncodeToString(buf), true
+	}
 	probe := buf
 	if len(probe) > 512 {
 		probe = probe[:512]

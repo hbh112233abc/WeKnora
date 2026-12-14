@@ -2,7 +2,7 @@
   <div class="popup-content">
     <div class="popup-content-wrapper">
       <!-- Pre-rendered HTML (already sanitized upstream) -->
-      <div v-if="isHtml" class="full-content html-content" v-html="processedContent"></div>
+      <div v-if="isHtml" ref="htmlContentRef" class="full-content html-content" v-html="processedContent"></div>
 
       <!-- Merged chunks from the same document -->
       <template v-else-if="blocks.length > 1">
@@ -28,8 +28,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue';
-import { sanitizeHTML } from '@/utils/security';
+import { computed, nextTick, ref, watch } from 'vue';
+import { hydrateProtectedFileImages, sanitizeHTML } from '@/utils/security';
 import { highlightText, highlightRegex } from '@/components/GlobalCommandPalette/useHighlight';
 import { cleanContent } from './contentClean';
 
@@ -44,6 +44,7 @@ interface Props {
   chunks?: ChunkContent[];
   chunkId?: string;
   knowledgeId?: string;
+  knowledgeBaseId?: string;
   highlight?: string;
   // When true, `highlight` is treated as a regex (e.g. grep's "a|b|c"),
   // otherwise as whitespace-separated literal terms.
@@ -52,6 +53,7 @@ interface Props {
 }
 
 const props = defineProps<Props>();
+const htmlContentRef = ref<HTMLElement | null>(null);
 
 const hasInfo = computed(() => !!(props.chunkId || props.knowledgeId));
 
@@ -59,6 +61,21 @@ const processedContent = computed(() => {
   if (!props.content) return '';
   return props.isHtml ? sanitizeHTML(props.content) : props.content;
 });
+
+watch(
+  [processedContent, () => props.isHtml, () => props.knowledgeBaseId, htmlContentRef],
+  async ([html, isHtml, kbId, root]) => {
+    if (!isHtml || !html || !root) return;
+    await nextTick();
+    if (!htmlContentRef.value) return;
+    const trimmedKbId = (kbId || '').trim();
+    await hydrateProtectedFileImages(
+      htmlContentRef.value,
+      trimmedKbId ? { mode: 'knowledgeBase', kbId: trimmedKbId } : undefined,
+    );
+  },
+  { immediate: true, flush: 'post' },
+);
 
 const renderBlock = (raw: string): string => {
   const cleaned = cleanContent(raw);
@@ -85,7 +102,7 @@ const blocks = computed(() => {
   max-height: 420px;
   max-width: 500px;
   border: 1px solid var(--td-component-stroke);
-  border-radius: 8px;
+  border-radius: var(--app-radius-md);
   background: var(--td-bg-color-container);
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.12);
   word-wrap: break-word;
@@ -101,7 +118,7 @@ const blocks = computed(() => {
   }
 
   .full-content {
-    font-size: 13px;
+    font-size: var(--app-text-md);
     color: var(--td-text-color-primary);
     line-height: 1.7;
     white-space: pre-wrap;
@@ -114,6 +131,13 @@ const blocks = computed(() => {
         margin: 8px 0;
         line-height: 1.7;
       }
+
+      // Reference chunks can embed <img>. The wrapper clips overflow-x, so an
+      // uncapped native-size image would be cut off with no way to see the rest.
+      :deep(img) {
+        max-width: 100%;
+        height: auto;
+      }
     }
   }
 
@@ -125,7 +149,7 @@ const blocks = computed(() => {
     }
 
     .chunk-block__label {
-      font-size: 11px;
+      font-size: var(--app-text-xs);
       font-weight: 600;
       color: var(--td-text-color-placeholder);
       margin-bottom: 4px;
@@ -151,7 +175,7 @@ const blocks = computed(() => {
 
   .popup-footer__item {
     font-family: var(--app-font-family-mono);
-    font-size: 10px;
+    font-size: var(--app-text-2xs);
     color: var(--td-text-color-placeholder);
     overflow: hidden;
     text-overflow: ellipsis;

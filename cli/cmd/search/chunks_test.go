@@ -6,6 +6,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -15,15 +16,19 @@ import (
 )
 
 type fakeChunksSvc struct {
-	results []*sdk.SearchResult
-	err     error
-	gotKB   string
-	gotQ    string
+	results     []*sdk.SearchResult
+	err         error
+	gotKB       string
+	gotQ        string
+	documentIDs []string
 }
 
-func (f *fakeChunksSvc) HybridSearch(_ context.Context, kbID string, p *sdk.SearchParams) ([]*sdk.SearchResult, error) {
+func (f *fakeChunksSvc) HybridSearch(
+	_ context.Context, kbID string, p *sdk.SearchParams, _ ...sdk.ResourceURLOptions,
+) ([]*sdk.SearchResult, error) {
 	f.gotKB = kbID
 	f.gotQ = p.QueryText
+	f.documentIDs = p.KnowledgeIDs
 	return f.results, f.err
 }
 
@@ -239,7 +244,20 @@ type capturingChunksSvc struct {
 	capture func(*sdk.SearchParams)
 }
 
-func (c *capturingChunksSvc) HybridSearch(_ context.Context, _ string, p *sdk.SearchParams) ([]*sdk.SearchResult, error) {
+func (c *capturingChunksSvc) HybridSearch(
+	_ context.Context, _ string, p *sdk.SearchParams, _ ...sdk.ResourceURLOptions,
+) ([]*sdk.SearchResult, error) {
 	c.capture(p)
 	return nil, nil
+}
+
+func TestSearchSelectedDocuments(t *testing.T) {
+	_, _ = iostreams.SetForTest(t)
+	opts := &ChunksOptions{Query: "return period", KBID: "kb"}
+	cmd := &cobra.Command{}
+	bindChunksFlags(cmd, opts)
+	require.NoError(t, cmd.ParseFlags([]string{"--doc", "retail", "--doc", "partner"}))
+	svc := &fakeChunksSvc{}
+	require.NoError(t, runChunks(context.Background(), opts, &cmdutil.FormatOptions{Mode: cmdutil.FormatJSON}, svc))
+	assert.Equal(t, []string{"retail", "partner"}, svc.documentIDs)
 }

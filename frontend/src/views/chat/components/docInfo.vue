@@ -46,7 +46,8 @@
                         <t-popup overlayClassName="refer-to-layer" placement="bottom-left" width="400"
                             :showArrow="false" trigger="click">
                             <template #content>
-                                <ContentPopup :content="safeProcessContent(chunk.content)" :is-html="true" />
+                                <ContentPopup :content="safeProcessContent(chunk.content)" :is-html="true"
+                                    :knowledge-base-id="group.knowledgeBaseId" />
                             </template>
                             <span class="doc-chunk-text">
                                 <span class="doc-chunk-index">{{ $t('chat.chunkLabel', { index: cIdx + 1 }) }}</span>
@@ -59,43 +60,45 @@
         </div>
     </div>
 </template>
-<script setup>
+<script setup lang="ts">
 import { computed, ref, reactive } from "vue";
-import { useRouter } from 'vue-router';
+import { useRouter, type LocationQueryRaw } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import { sanitizeHTML } from '@/utils/security';
 import ContentPopup from './tool-results/ContentPopup.vue';
 import { useChatReferencesDrawer } from '@/composables/useChatReferencesDrawer';
+import type { ChatMessage, StreamKnowledgeReference } from '@/api/chat/streamTypes';
+
+interface DocReferenceGroup {
+    key: string;
+    title: string;
+    knowledgeId?: string;
+    knowledgeBaseId?: string;
+    chunks: StreamKnowledgeReference[];
+}
 
 const router = useRouter();
 const { t } = useI18n();
 const referencesDrawer = useChatReferencesDrawer();
 
-const props = defineProps({
-    content: {
-        type: String,
-        required: false
-    },
-    session: {
-        type: Object,
-        required: false
-    },
-    embeddedMode: {
-        type: Boolean,
-        default: false
-    },
-    timelineMode: {
-        type: Boolean,
-        default: false
-    },
-    contentOnly: {
-        type: Boolean,
-        default: false
+const props = withDefaults(
+    defineProps<{
+        content?: string;
+        session?: Pick<ChatMessage, 'knowledge_references'>;
+        embeddedMode?: boolean;
+        timelineMode?: boolean;
+        contentOnly?: boolean;
+    }>(),
+    {
+        session: () => ({}),
+        embeddedMode: false,
+        timelineMode: false,
+        contentOnly: false,
     }
-});
+);
 
 const showReferBox = ref(false);
-const expandedGroups = reactive({});
+const expandedGroups = reactive<Record<string, boolean>>({});
 
 const referBoxSwitch = () => {
     const refs = props.session?.knowledge_references;
@@ -106,37 +109,39 @@ const referBoxSwitch = () => {
     showReferBox.value = !showReferBox.value;
 };
 
-const toggleGroup = (key) => {
+const toggleGroup = (key: string) => {
     expandedGroups[key] = !expandedGroups[key];
 };
 
-const webSearchRefs = computed(() => {
+const webSearchRefs = computed<StreamKnowledgeReference[]>(() => {
     if (!props.session?.knowledge_references) return [];
-    return props.session.knowledge_references.filter(item => item.chunk_type === 'web_search');
+    return props.session.knowledge_references.filter((item) => item.chunk_type === 'web_search');
 });
 
-const knowledgeRefs = computed(() => {
+const knowledgeRefs = computed<StreamKnowledgeReference[]>(() => {
     if (!props.session?.knowledge_references) return [];
-    return props.session.knowledge_references.filter(item => item.chunk_type !== 'web_search');
+    return props.session.knowledge_references.filter((item) => item.chunk_type !== 'web_search');
 });
 
-const groupedKnowledgeRefs = computed(() => {
+const groupedKnowledgeRefs = computed<DocReferenceGroup[]>(() => {
     const refs = knowledgeRefs.value;
     if (!refs.length) return [];
 
-    const groupMap = new Map();
+    const groupMap = new Map<string, DocReferenceGroup>();
     for (const item of refs) {
-        const key = item.knowledge_id || item.knowledge_title || item.id;
-        if (!groupMap.has(key)) {
-            groupMap.set(key, {
+        const key = String(item.knowledge_id || item.knowledge_title || item.id || '');
+        let group = groupMap.get(key);
+        if (!group) {
+            group = {
                 key,
                 title: item.knowledge_title || item.knowledge_filename || key,
                 knowledgeId: item.knowledge_id,
                 knowledgeBaseId: item.knowledge_base_id,
                 chunks: [],
-            });
+            };
+            groupMap.set(key, group);
         }
-        groupMap.get(key).chunks.push(item);
+        group.chunks.push(item);
     }
     return Array.from(groupMap.values());
 });
@@ -157,22 +162,22 @@ const headerText = computed(() => {
     return t('chat.referencesTitle', { count: total });
 });
 
-const safeProcessContent = (content) => {
+const safeProcessContent = (content?: string): string => {
     if (!content) return '';
     const sanitized = sanitizeHTML(content);
     return sanitized.replace(/\n/g, '<br/>');
 };
 
-const truncateContent = (content, maxLen) => {
+const truncateContent = (content: string | undefined, maxLen: number): string => {
     if (!content) return '';
     const text = content.replace(/\n/g, ' ').trim();
     if (text.length <= maxLen) return text;
     return text.slice(0, maxLen) + '...';
 };
 
-const getDocumentHref = (group) => {
+const getDocumentHref = (group: DocReferenceGroup): string => {
     if (!group.knowledgeBaseId) return '';
-    const query = {};
+    const query: LocationQueryRaw = {};
     if (group.knowledgeId) {
         query.knowledge_id = group.knowledgeId;
     }
@@ -182,7 +187,7 @@ const getDocumentHref = (group) => {
     }).href;
 };
 
-const getWebSearchUrl = (item) => {
+const getWebSearchUrl = (item: StreamKnowledgeReference): string => {
     if (item.metadata?.url) {
         return item.metadata.url;
     }
@@ -192,7 +197,7 @@ const getWebSearchUrl = (item) => {
     return '#';
 };
 
-const getWebSearchDisplayText = (item) => {
+const getWebSearchDisplayText = (item: StreamKnowledgeReference): string => {
     if (item.knowledge_title) {
         return item.knowledge_title;
     }
@@ -219,9 +224,9 @@ const getWebSearchDisplayText = (item) => {
 
     display: flex;
     flex-direction: column;
-    font-size: 12px;
+    font-size: var(--app-text-sm);
     width: 100%;
-    border-radius: 8px;
+    border-radius: var(--app-radius-md);
     background-color: var(--td-bg-color-container);
     border: .5px solid var(--td-component-stroke);
     box-shadow: 0 2px 4px var(--refer-brand-8);
@@ -244,7 +249,7 @@ const getWebSearchDisplayText = (item) => {
         border: 0;
         box-shadow: none;
         margin-bottom: 0;
-        font-size: 13px;
+        font-size: var(--app-text-md);
 
         .refer_header {
             padding: 0;
@@ -252,7 +257,7 @@ const getWebSearchDisplayText = (item) => {
             color: var(--td-text-color-secondary);
 
             .refer_title span {
-                font-size: 14px;
+                font-size: var(--app-text-base);
                 white-space: normal;
             }
         }
@@ -281,14 +286,14 @@ const getWebSearchDisplayText = (item) => {
         .doc-group-title {
             color: var(--td-text-color-secondary);
             font-weight: 400;
-            font-size: 13px;
+            font-size: var(--app-text-md);
             max-width: min(520px, 100%);
         }
 
         .doc-group-count,
         .doc-chunk-text,
         .doc-chunk-index {
-            font-size: 12px;
+            font-size: var(--app-text-sm);
         }
 
         .doc-group-icon {
@@ -325,12 +330,12 @@ const getWebSearchDisplayText = (item) => {
 
             span {
                 white-space: nowrap;
-                font-size: 12px;
+                font-size: var(--app-text-sm);
             }
         }
 
         .refer_show_icon {
-            font-size: 14px;
+            font-size: var(--app-text-base);
             padding: 0 2px 1px 2px;
             color: var(--td-brand-color);
             flex-shrink: 0;
@@ -368,7 +373,7 @@ const getWebSearchDisplayText = (item) => {
     text-overflow: ellipsis;
     line-height: 20px;
     padding: 2px 0;
-    transition: all 0.2s ease;
+    transition: all var(--app-motion-base) ease;
     border-bottom: 1px dashed var(--td-brand-color);
 
     &:hover {
@@ -391,9 +396,9 @@ const getWebSearchDisplayText = (item) => {
         align-items: center;
         justify-content: space-between;
         padding: 4px 4px;
-        border-radius: 4px;
+        border-radius: var(--app-radius-xs);
         cursor: pointer;
-        transition: background-color 0.15s ease;
+        transition: background-color var(--app-motion-fast) ease;
 
         &:hover {
             background-color: var(--refer-brand-4);
@@ -429,7 +434,7 @@ const getWebSearchDisplayText = (item) => {
 
         .doc-group-count {
             color: var(--td-text-color-placeholder);
-            font-size: 11px;
+            font-size: var(--app-text-xs);
             margin-left: 6px;
             white-space: nowrap;
             flex-shrink: 0;
@@ -446,11 +451,11 @@ const getWebSearchDisplayText = (item) => {
             justify-content: center;
             width: 22px;
             height: 22px;
-            border-radius: 4px;
+            border-radius: var(--app-radius-xs);
             color: var(--td-brand-color);
             cursor: pointer;
             text-decoration: none;
-            transition: all 0.15s ease;
+            transition: all var(--app-motion-fast) ease;
 
             &:hover {
                 background-color: var(--refer-brand-12);
@@ -467,12 +472,12 @@ const getWebSearchDisplayText = (item) => {
     .doc-chunk-text {
         display: block;
         color: var(--td-text-color-secondary);
-        font-size: 12px;
+        font-size: var(--app-text-sm);
         line-height: 18px;
         padding: 3px 6px;
-        border-radius: 4px;
+        border-radius: var(--app-radius-xs);
         cursor: pointer;
-        transition: background-color 0.15s ease;
+        transition: background-color var(--app-motion-fast) ease;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
@@ -484,7 +489,7 @@ const getWebSearchDisplayText = (item) => {
 
         .doc-chunk-index {
             color: var(--td-text-color-placeholder);
-            font-size: 11px;
+            font-size: var(--app-text-xs);
             margin-right: 4px;
         }
     }

@@ -89,6 +89,30 @@ export function getRetrievalSearchSource(
   return 'knowledge'
 }
 
+// kb_counts is keyed by knowledge base id. The caption says "files", so count
+// distinct documents on the result rows instead. A blank id falls back to the
+// title, which is what the expanded result list shows. History copies web hits
+// into results (knowledge_id is the URL) and used to leave them out of
+// kb_counts, so a web_search row is not a file.
+export function countSearchResultFiles(results: unknown): number {
+  if (!Array.isArray(results)) return 0
+  const files = new Set<string>()
+  for (const item of results) {
+    if (!item || typeof item !== 'object') continue
+    const row = item as Record<string, unknown>
+    if (row.chunk_type === 'web_search') continue
+    const key = searchResultFileKey(row)
+    if (key) files.add(key)
+  }
+  return files.size
+}
+
+function searchResultFileKey(row: Record<string, unknown>): string {
+  const id = typeof row.knowledge_id === 'string' ? row.knowledge_id.trim() : ''
+  if (id) return id
+  return typeof row.knowledge_title === 'string' ? row.knowledge_title.trim() : ''
+}
+
 function getRetrievalStatusKeys(source: RetrievalSearchSource, failed: boolean) {
   if (source === 'web') {
     return failed
@@ -119,7 +143,19 @@ export function getKnowledgeSearchSummaryHtml(
 
   const results = toolData.results
   const count = (Array.isArray(results) ? results.length : 0) || Number(toolData.count) || 0
-  if (count === 0) return t('agentStream.search.noResults')
+  if (count === 0) {
+    // Retrieval found candidates but none cleared the relevance threshold, so the
+    // turn answered from the fallback with nothing retrieved in its context. Say
+    // that rather than "no matching content": the difference is what tells you to
+    // look at the threshold instead of the knowledge base.
+    const candidateCount = Number(toolData.candidate_count) || 0
+    if (candidateCount > 0) {
+      return t('agentStream.search.candidatesBelowThreshold', {
+        count: `<strong>${candidateCount}</strong>`,
+      })
+    }
+    return t('agentStream.search.noResults')
+  }
 
   const searchSource = getRetrievalSearchSource(null, toolData)
   const webCount = Number(toolData.web_count) || 0
@@ -129,12 +165,11 @@ export function getKnowledgeSearchSummaryHtml(
     return t('agentStream.search.webResults', { count: `<strong>${count}</strong>` })
   }
 
-  const kbCounts = toolData.kb_counts
-  const kbCount = kbCounts && typeof kbCounts === 'object' ? Object.keys(kbCounts).length : 0
-  if (kbCount > 0) {
+  const fileCount = countSearchResultFiles(results)
+  if (fileCount > 0) {
     return t('agentStream.search.foundResultsFromFiles', {
       count: `<strong>${count}</strong>`,
-      files: `<strong>${kbCount}</strong>`,
+      files: `<strong>${fileCount}</strong>`,
     })
   }
 

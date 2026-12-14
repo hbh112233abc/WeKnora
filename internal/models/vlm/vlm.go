@@ -2,22 +2,49 @@ package vlm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/Tencent/WeKnora/internal/logger"
-	"github.com/Tencent/WeKnora/internal/models/provider"
+	"github.com/Tencent/WeKnora/internal/models/providers"
+	modelruntime "github.com/Tencent/WeKnora/internal/models/runtime"
 	"github.com/Tencent/WeKnora/internal/models/utils/ollama"
 	"github.com/Tencent/WeKnora/internal/types"
 )
+
+// ErrTruncatedCompletion means the model exhausted its output budget
+// (finish_reason=length). Callers can errors.Is it to tell a truncated answer
+// apart from a genuinely empty one.
+var ErrTruncatedCompletion = errors.New("VLM completion truncated")
 
 // VLM defines the interface for Vision Language Model operations.
 type VLM interface {
 	// Predict sends one or more images with a text prompt to the VLM and returns the generated text.
 	Predict(ctx context.Context, imgBytes [][]byte, prompt string) (string, error)
+	// PredictWithOptions sends the same request with per-call tunings that the
+	// client-level config cannot express. Implementations must honour it; the
+	// decorators below pass it through untouched.
+	PredictWithOptions(ctx context.Context, imgBytes [][]byte, prompt string, opts *PredictOptions) (string, error)
 
 	GetModelName() string
 	GetModelID() string
+}
+
+// PredictOptions tunes a single image request. Every field is optional and nil
+// means "whatever this client was built with", which is what keeps the model
+// row, the knowledge base and the per-action switch from overriding each other
+// by accident: an unset field never writes anything.
+type PredictOptions struct {
+	// Thinking pins the thinking switch for this call. Leaving a reasoning model
+	// on costs a vision call more than it returns it: the completion budget goes
+	// to reasoning, and at the vision default temperature the answer can come
+	// back empty after the model has already listed the answer in its reasoning.
+	// An OCR caller cannot tell that apart from an image with no text, so the
+	// switch is per-action rather than per-model.
+	Thinking *bool
+	// RejectTruncated requires a complete reply from adapters that can return partial text.
+	RejectTruncated bool
 }
 
 // Config holds the configuration needed to create a VLM instance.
@@ -32,7 +59,12 @@ type Config struct {
 	// MaxConcurrency caps concurrent background calls to this model; 0 falls
 	// back to the process-wide default (see limiter.GateN).
 	MaxConcurrency int
-	Extra          map[string]any
+	// Spec carries per-row catalog overrides (protocol, compat, levels). VLM
+	// calls now go through the chat factory, so the override has to travel
+	// with them — otherwise /models reports capabilities computed WITH the
+	// override while the actual request is built without it.
+	Spec  *types.ModelSpecOverride
+	Extra map[string]any
 	// CustomHeaders 允许在调用远程 API 时附加自定义 HTTP 请求头（类似 OpenAI Python SDK 的 extra_headers）。
 	CustomHeaders map[string]string
 	AppID         string
@@ -64,6 +96,7 @@ func ConfigFromModel(m *types.Model, appID, appSecret string) *Config {
 		InterfaceType:  ifType,
 		Provider:       m.Parameters.Provider,
 		MaxConcurrency: m.Parameters.MaxConcurrency,
+		Spec:           m.Parameters.Spec,
 		Extra:          stringMapToAnyMap(m.Parameters.ExtraConfig),
 		CustomHeaders:  m.Parameters.CustomHeaders,
 		AppID:          appID,
@@ -97,18 +130,21 @@ func NewVLM(config *Config, ollamaService *ollama.OllamaService) (VLM, error) {
 	return wrapVLMConcurrency(v, config.MaxConcurrency, err)
 }
 
-func newVLM(config *Config, ollamaService *ollama.OllamaService) (VLM, error) {
-	ifType := strings.ToLower(config.InterfaceType)
+// UsesOllama reports whether the VLM uses the server-configured Ollama client.
+func UsesOllama(source types.ModelSource, interfaceType string) bool {
+	return strings.ToLower(interfaceType) == "ollama" || source == types.ModelSourceLocal
+}
 
-	if ifType == "ollama" || config.Source == types.ModelSourceLocal {
+func newVLM(config *Config, ollamaService *ollama.OllamaService) (VLM, error) {
+	if UsesOllama(config.Source, config.InterfaceType) {
 		return NewOllamaVLM(config, ollamaService)
 	}
 
-	providerName := provider.ProviderName(config.Provider)
-	if providerName == "" {
-		providerName = provider.DetectProvider(config.BaseURL)
+	providerID := config.Provider
+	if providerID == "" {
+		providerID = modelruntime.DetectByURL(config.BaseURL)
 	}
-	if providerName == provider.ProviderWeKnoraCloud {
+	if providerID == providers.WeKnoraCloudID {
 		return NewWeKnoraCloudVLM(config)
 	}
 

@@ -2,17 +2,19 @@ package repository
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/common"
+	"github.com/Tencent/WeKnora/internal/database/dialect"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"gorm.io/gorm"
 )
+
+var ErrChunkRevisionConflict = errors.New("chunk revision conflict")
 
 // ErrChunkNotFound is returned when a chunk lookup finds no row. A typed
 // sentinel (matching the ErrXNotFound convention used by the other repos)
@@ -31,33 +33,66 @@ func NewChunkRepository(db *gorm.DB) interfaces.ChunkRepository {
 	return &chunkRepository{db: db}
 }
 
-// CreateChunks creates multiple chunks in batches.
-// Uses Omit("SeqID") so GORM won't include the auto-increment column in the
-// INSERT, which avoids MySQL generating ON DUPLICATE KEY UPDATE and the
-// resulting gap-lock deadlocks under concurrent writes.
-// A deadlock retry wrapper is kept as defense-in-depth for any remaining
-// edge cases on secondary unique indexes.
+// createChunksBatchSize is the number of rows per INSERT statement. Chunk rows
+// carry long text columns, so the batch is kept well below the bind-parameter
+// limits of the supported drivers while still amortizing round trips.
+const createChunksBatchSize = 500
+
+// updateChunksBatchSize bounds the rows per batch UPDATE so the bind-parameter
+// count (6 per row) stays far below the PostgreSQL limit of 65535.
+const updateChunksBatchSize = 1000
+
+// updateByIDsBatchSize bounds the IN list for UPDATE ... WHERE id IN (...).
+const updateByIDsBatchSize = 5000
+
+// CreateChunks creates multiple chunks in batches inside a single transaction.
+//
+// SourceContent is intentionally left empty on create. It records the parser
+// output only once a user edits the chunk (see chunkService.UpdateDocumentChunk,
+// which backfills it from Content on the first edit). Writing a copy of Content
+// for every chunk doubled the insert volume and the TOAST footprint for no
+// benefit.
 func (r *chunkRepository) CreateChunks(ctx context.Context, chunks []*types.Chunk) error {
+	if len(chunks) == 0 {
+		return nil
+	}
 	for _, chunk := range chunks {
 		chunk.Content = common.CleanInvalidUTF8(chunk.Content)
-	}
-
-	db := r.db.WithContext(ctx)
-
-	// SQLite doesn't support autoIncrement on non-PK columns,
-	// so we must pre-assign SeqIDs manually (safe: single connection).
-	// PostgreSQL / MySQL use DB sequences — skip to avoid duplicate key
-	// races under concurrent inserts.
-	if db.Dialector.Name() == "sqlite" {
-		if err := types.AssignChunkSeqIDs(db, chunks); err != nil {
-			return fmt.Errorf("failed to assign chunk seq_ids: %w", err)
+		chunk.ContextHeader = common.CleanInvalidUTF8(chunk.ContextHeader)
+		if chunk.SourceContent != "" {
+			chunk.SourceContent = common.CleanInvalidUTF8(chunk.SourceContent)
+		}
+		if chunk.IndexStatus == "" {
+			chunk.IndexStatus = "ready"
 		}
 	}
 
-	// Select("*") ensures zero-value fields (IsEnabled=false, Flags=0) are
-	// explicitly inserted, bypassing GORM's default value behavior.
-	// SeqID=0 is skipped by GORM automatically (autoIncrement tag).
-	return db.Select("*").CreateInBatches(chunks, 100).Error
+	// GORM substitutes default:true for a zero bool even with Select("*").
+	// A non-nil pointer makes both true and false explicit on insert, while
+	// embedding the original chunk keeps generated seq_ids and timestamps on it.
+	type chunkInsert struct {
+		*types.Chunk
+		IsEnabled *bool
+	}
+	rows := make([]chunkInsert, len(chunks))
+	for i, chunk := range chunks {
+		rows[i] = chunkInsert{Chunk: chunk, IsEnabled: &chunk.IsEnabled}
+	}
+
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// SQLite doesn't support autoIncrement on non-PK columns, so SeqIDs are
+		// pre-assigned from MAX(seq_id). Doing it inside the write transaction
+		// keeps the read and the insert on the same connection.
+		// PostgreSQL uses a DB sequence — skip to avoid duplicate key races.
+		if dialect.IsSQLite(tx) {
+			if err := types.AssignChunkSeqIDs(tx, chunks); err != nil {
+				return fmt.Errorf("failed to assign chunk seq_ids: %w", err)
+			}
+		}
+
+		// SeqID=0 is skipped by GORM automatically (autoIncrement tag).
+		return tx.Table("chunks").Select("*").CreateInBatches(rows, createChunksBatchSize).Error
+	})
 }
 
 // GetChunkByID retrieves a chunk by its ID and tenant ID
@@ -96,6 +131,25 @@ func (r *chunkRepository) GetChunkBySeqID(ctx context.Context, tenantID uint64, 
 	return &chunk, nil
 }
 
+// PublishedChunkIDs checks remote search candidates without reading the
+// (potentially large) chunk bodies. GORM excludes soft-deleted chunks.
+func (r *chunkRepository) PublishedChunkIDs(
+	ctx context.Context, tenantID uint64, kbIDs, ids []string,
+) (map[string]bool, error) {
+	var live []string
+	if err := r.db.WithContext(ctx).Model(&types.Chunk{}).
+		Where("tenant_id = ? AND knowledge_base_id IN ? AND id IN ?", tenantID, kbIDs, ids).
+		Where("is_enabled = ? AND COALESCE(index_status, '') NOT IN ?", true, []string{"processing", "failed"}).
+		Pluck("id", &live).Error; err != nil {
+		return nil, err
+	}
+	result := make(map[string]bool, len(live))
+	for _, id := range live {
+		result[id] = true
+	}
+	return result, nil
+}
+
 // ListChunksByID retrieves multiple chunks by their IDs
 func (r *chunkRepository) ListChunksByID(
 	ctx context.Context, tenantID uint64, ids []string,
@@ -116,6 +170,21 @@ func (r *chunkRepository) ListChunksByIDOnly(ctx context.Context, ids []string) 
 	}
 	var chunks []*types.Chunk
 	if err := r.db.WithContext(ctx).Where("id IN ?", ids).Find(&chunks).Error; err != nil {
+		return nil, err
+	}
+	return chunks, nil
+}
+
+// ListChunkEvidenceByIDOnly validates graph references without loading content.
+// Find retains Chunk's default soft-delete scope; the caller checks KB access.
+func (r *chunkRepository) ListChunkEvidenceByIDOnly(ctx context.Context, ids []string) ([]*types.Chunk, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	var chunks []*types.Chunk
+	if err := r.db.WithContext(ctx).
+		Select("id, knowledge_base_id, knowledge_id, is_enabled").
+		Where("id IN ?", ids).Find(&chunks).Error; err != nil {
 		return nil, err
 	}
 	return chunks, nil
@@ -151,6 +220,26 @@ func (r *chunkRepository) ListChunksByKnowledgeID(
 	return chunks, nil
 }
 
+// ListChunksByKnowledgeIDAndTypes lists a knowledge's chunks restricted to the
+// given chunk types. ListChunksByKnowledgeID is text-only by design, so callers
+// that also need summary / parent_text / image chunks come through here rather
+// than widening that query underneath its existing callers.
+func (r *chunkRepository) ListChunksByKnowledgeIDAndTypes(
+	ctx context.Context, tenantID uint64, knowledgeID string, chunkTypes []types.ChunkType,
+) ([]*types.Chunk, error) {
+	if len(chunkTypes) == 0 {
+		return nil, nil
+	}
+	var chunks []*types.Chunk
+	if err := r.db.WithContext(ctx).
+		Where("tenant_id = ? AND knowledge_id = ? AND chunk_type IN ?", tenantID, knowledgeID, chunkTypes).
+		Order("chunk_index ASC").
+		Find(&chunks).Error; err != nil {
+		return nil, err
+	}
+	return chunks, nil
+}
+
 // ListPagedChunksByKnowledgeID lists chunks for a knowledge ID with pagination
 func (r *chunkRepository) ListPagedChunksByKnowledgeID(
 	ctx context.Context,
@@ -163,6 +252,7 @@ func (r *chunkRepository) ListPagedChunksByKnowledgeID(
 	searchField string,
 	sortOrder string,
 	knowledgeType string,
+	isEnabled *bool,
 ) ([]*types.Chunk, int64, error) {
 	var chunks []*types.Chunk
 	var total int64
@@ -174,49 +264,53 @@ func (r *chunkRepository) ListPagedChunksByKnowledgeID(
 		if len(tagIDs) > 0 {
 			db = db.Where("tag_id IN ?", tagIDs)
 		}
+		if isEnabled != nil {
+			db = db.Where("is_enabled = ?", *isEnabled)
+		}
 		if keyword != "" {
-			like := "%" + keyword + "%"
+			like := "%" + escapeLikeKeyword(keyword) + "%"
 
 			// Document type: search content only
 			if knowledgeType != types.KnowledgeTypeFAQ {
-				db = db.Where("content LIKE ?", like)
+				db = db.Where("content LIKE ? ESCAPE ?", like, likeEscapeChar)
 				return db
 			}
 
 			// FAQ type: search based on searchField
-			// 根据数据库类型使用不同的 JSON 查询语法
-			isPostgres := db.Dialector.Name() == "postgres"
+			// Use PostgreSQL JSONB operators or SQLite JSON functions.
+			isPostgres := dialect.IsPostgres(db)
 
 			switch searchField {
 			case "standard_question":
 				// Search only in standard_question field of metadata
 				if isPostgres {
-					db = db.Where("metadata->>'standard_question' ILIKE ?", like)
+					db = db.Where("metadata->>'standard_question' ILIKE ? ESCAPE ?", like, likeEscapeChar)
 				} else {
-					// MySQL: metadata->>'$.standard_question' (MySQL 5.7.13+)
-					// 也可以用 JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.standard_question'))
-					db = db.Where("metadata->>'$.standard_question' LIKE ?", like)
+					db = db.Where("metadata->>'$.standard_question' LIKE ? ESCAPE ?", like, likeEscapeChar)
 				}
 			case "similar_questions":
 				// Search in similar_questions array of metadata
 				if isPostgres {
-					db = db.Where("(metadata->'similar_questions')::text ILIKE ?", like)
+					db = db.Where("(metadata->'similar_questions')::text ILIKE ? ESCAPE ?", like, likeEscapeChar)
 				} else {
-					db = db.Where("JSON_EXTRACT(metadata, '$.similar_questions') LIKE ?", like)
+					db = db.Where("JSON_EXTRACT(metadata, '$.similar_questions') LIKE ? ESCAPE ?",
+						like, likeEscapeChar)
 				}
 			case "answers":
 				// Search in answers array of metadata
 				if isPostgres {
-					db = db.Where("(metadata->'answers')::text ILIKE ?", like)
+					db = db.Where("(metadata->'answers')::text ILIKE ? ESCAPE ?", like, likeEscapeChar)
 				} else {
-					db = db.Where("JSON_EXTRACT(metadata, '$.answers') LIKE ?", like)
+					db = db.Where("JSON_EXTRACT(metadata, '$.answers') LIKE ? ESCAPE ?", like, likeEscapeChar)
 				}
 			default:
 				// Search in all fields (content and metadata)
 				if isPostgres {
-					db = db.Where("(content ILIKE ? OR metadata::text ILIKE ?)", like, like)
+					db = db.Where("(content ILIKE ? ESCAPE ? OR metadata::text ILIKE ? ESCAPE ?)",
+						like, likeEscapeChar, like, likeEscapeChar)
 				} else {
-					db = db.Where("(content LIKE ? OR CAST(metadata AS CHAR) LIKE ?)", like, like)
+					db = db.Where("(content LIKE ? ESCAPE ? OR CAST(metadata AS TEXT) LIKE ? ESCAPE ?)",
+						like, likeEscapeChar, like, likeEscapeChar)
 				}
 			}
 		}
@@ -236,16 +330,19 @@ func (r *chunkRepository) ListPagedChunksByKnowledgeID(
 	// Determine sort order based on knowledge type
 	var orderClause string
 	if knowledgeType == types.KnowledgeTypeFAQ {
-		// FAQ: sort by updated_at
-		orderClause = "updated_at DESC"
+		// FAQ: sort by updated_at, then ID to keep pagination stable when
+		// bulk imports give multiple entries the same timestamp.
+		orderClause = "updated_at DESC, id DESC"
 		if sortOrder == "asc" {
-			orderClause = "updated_at ASC"
+			orderClause = "updated_at ASC, id ASC"
 		}
 	} else {
-		// Document: sort by chunk_index
-		orderClause = "chunk_index ASC"
+		// Document: sort by chunk_index, then ID. FAQ entries read through this
+		// branch all have chunk_index 0, so without the ID their pages can
+		// repeat and omit entries.
+		orderClause = "chunk_index ASC, id ASC"
 		if sortOrder == "desc" {
-			orderClause = "chunk_index DESC"
+			orderClause = "chunk_index DESC, id DESC"
 		}
 	}
 
@@ -274,6 +371,42 @@ func (r *chunkRepository) ListChunkByParentID(
 	return chunks, nil
 }
 
+// ListChunkNeighbors implements interfaces.ChunkRepository.
+func (r *chunkRepository) ListChunkNeighbors(
+	ctx context.Context,
+	tenantID uint64,
+	knowledgeID string,
+	chunkIndex int,
+	before int,
+	after int,
+	chunkTypes []types.ChunkType,
+) ([]*types.Chunk, error) {
+	base := func() *gorm.DB {
+		return r.db.WithContext(ctx).
+			Where("tenant_id = ? AND knowledge_id = ? AND chunk_type IN (?) AND status in (?) AND is_enabled = ?",
+				tenantID, knowledgeID, chunkTypes,
+				[]int{int(types.ChunkStatusIndexed), int(types.ChunkStatusDefault)}, true)
+	}
+	var preceding, following []*types.Chunk
+	if before > 0 {
+		if err := base().Where("chunk_index < ?", chunkIndex).
+			Order("chunk_index DESC").Limit(before).Find(&preceding).Error; err != nil {
+			return nil, err
+		}
+	}
+	if after > 0 {
+		if err := base().Where("chunk_index > ?", chunkIndex).
+			Order("chunk_index ASC").Limit(after).Find(&following).Error; err != nil {
+			return nil, err
+		}
+	}
+	out := make([]*types.Chunk, 0, len(preceding)+len(following))
+	for i := len(preceding) - 1; i >= 0; i-- {
+		out = append(out, preceding[i])
+	}
+	return append(out, following...), nil
+}
+
 func (r *chunkRepository) ListChunksByParentIDs(
 	ctx context.Context,
 	tenantID uint64,
@@ -291,11 +424,91 @@ func (r *chunkRepository) ListChunksByParentIDs(
 	return chunks, nil
 }
 
+// ListChunksByParentIDsOnly retrieves chunks by parent IDs without tenant
+// filter, for expansions whose parent IDs come from org-shared KB retrieval
+// results owned by another workspace (#3342).
+func (r *chunkRepository) ListChunksByParentIDsOnly(
+	ctx context.Context, parentIDs []string,
+) ([]*types.Chunk, error) {
+	if len(parentIDs) == 0 {
+		return nil, nil
+	}
+	var chunks []*types.Chunk
+	if err := r.db.WithContext(ctx).
+		Where("parent_chunk_id IN ?", parentIDs).
+		Find(&chunks).Error; err != nil {
+		return nil, err
+	}
+	return chunks, nil
+}
+
 // UpdateChunk updates a chunk using GORM Save, which updates ALL fields
 // except SeqID (auto-increment, must not be overwritten).
 // Make sure the chunk object is complete (e.g., fetched from DB) before calling this method.
 func (r *chunkRepository) UpdateChunk(ctx context.Context, chunk *types.Chunk) error {
 	return r.db.WithContext(ctx).Omit("SeqID").Save(chunk).Error
+}
+
+func (r *chunkRepository) CreateChunkRevision(ctx context.Context, revision *types.ChunkRevision) error {
+	return r.db.WithContext(ctx).Create(revision).Error
+}
+
+func (r *chunkRepository) SaveChunkRevision(
+	ctx context.Context, chunk *types.Chunk, revision *types.ChunkRevision, expectedRevision int,
+) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		imageText := chunk.ChunkType == types.ChunkTypeImageOCR || chunk.ChunkType == types.ChunkTypeImageCaption
+		if imageText {
+			if err := syncEditedImageCopies(tx, chunk, expectedRevision); err != nil {
+				return err
+			}
+		}
+		fields := map[string]interface{}{
+			"content":          common.CleanInvalidUTF8(chunk.Content),
+			"source_content":   common.CleanInvalidUTF8(chunk.SourceContent),
+			"source_locators":  chunk.SourceLocators,
+			"content_revision": chunk.ContentRevision,
+			"is_enabled":       chunk.IsEnabled,
+			"metadata":         chunk.Metadata,
+			"index_status":     chunk.IndexStatus,
+			"last_editor_id":   chunk.LastEditorID,
+			"updated_at":       chunk.UpdatedAt,
+		}
+		if imageText {
+			fields["image_info"] = chunk.ImageInfo
+			fields["content_hash"] = chunk.ContentHash
+		}
+		result := tx.Model(&types.Chunk{}).
+			Where("id = ? AND tenant_id = ? AND content_revision = ?", chunk.ID, chunk.TenantID, expectedRevision).
+			Updates(fields)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return ErrChunkRevisionConflict
+		}
+		return tx.Create(revision).Error
+	})
+}
+
+func (r *chunkRepository) ListChunkRevisions(
+	ctx context.Context, tenantID uint64, chunkID string,
+) ([]*types.ChunkRevision, error) {
+	var revisions []*types.ChunkRevision
+	err := r.db.WithContext(ctx).
+		Where("tenant_id = ? AND chunk_id = ?", tenantID, chunkID).
+		Order("revision DESC").Find(&revisions).Error
+	return revisions, err
+}
+
+func (r *chunkRepository) GetChunkRevision(
+	ctx context.Context, tenantID uint64, chunkID string, revision int,
+) (*types.ChunkRevision, error) {
+	var item types.ChunkRevision
+	err := r.db.WithContext(ctx).
+		Where("tenant_id = ? AND chunk_id = ? AND revision = ?", tenantID, chunkID, revision).
+		First(&item).Error
+	return &item, err
 }
 
 // SaveChunks persists full chunk objects in a single transaction using GORM Save (UPDATE).
@@ -331,109 +544,127 @@ func (r *chunkRepository) SaveChunks(ctx context.Context, chunks []*types.Chunk)
 //   - other fields not listed above
 //
 // If you need to update metadata or content_hash, use UpdateChunk (single) instead.
+//
+// On PostgreSQL the rows are joined against a VALUES list, so the statement
+// costs O(N) instead of the O(N²) of a CASE-per-column chain. Other dialects
+// run one small UPDATE per row inside a single transaction, which is also
+// O(N) and keeps the statement well within their bind-parameter limits.
 func (r *chunkRepository) UpdateChunks(ctx context.Context, chunks []*types.Chunk) error {
 	if len(chunks) == 0 {
 		return nil
 	}
 
-	// Build batch update SQL with CASE expressions
-	var ids []string
-	contentCases := make([]string, 0, len(chunks))
-	isEnabledCases := make([]string, 0, len(chunks))
-	tagIDCases := make([]string, 0, len(chunks))
-	flagsCases := make([]string, 0, len(chunks))
-	statusCases := make([]string, 0, len(chunks))
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for start := 0; start < len(chunks); start += updateChunksBatchSize {
+			end := start + updateChunksBatchSize
+			if end > len(chunks) {
+				end = len(chunks)
+			}
+			batch := chunks[start:end]
 
-	var contentArgs []interface{}
-	var isEnabledArgs []interface{}
-	var tagIDArgs []interface{}
-	var flagsArgs []interface{}
-	var statusArgs []interface{}
-
-	for _, chunk := range chunks {
-		ids = append(ids, chunk.ID)
-		content := common.CleanInvalidUTF8(chunk.Content)
-
-		contentCases = append(contentCases, "WHEN id = ? THEN ?")
-		contentArgs = append(contentArgs, chunk.ID, content)
-
-		// Convert bool to string for PostgreSQL compatibility
-		isEnabledStr := "false"
-		if chunk.IsEnabled {
-			isEnabledStr = "true"
+			var err error
+			if dialect.IsPostgres(tx) {
+				err = updateChunksPostgres(tx, batch)
+			} else {
+				err = updateChunksRowByRow(tx, batch)
+			}
+			if err != nil {
+				return err
+			}
 		}
-		isEnabledCases = append(isEnabledCases, "WHEN id = ? THEN ?")
-		isEnabledArgs = append(isEnabledArgs, chunk.ID, isEnabledStr)
+		return nil
+	})
+}
 
-		tagIDCases = append(tagIDCases, "WHEN id = ? THEN ?")
-		tagIDArgs = append(tagIDArgs, chunk.ID, chunk.TagID)
-
-		flagsCases = append(flagsCases, "WHEN id = ? THEN ?")
-		flagsArgs = append(flagsArgs, chunk.ID, fmt.Sprintf("%d", chunk.Flags))
-
-		statusCases = append(statusCases, "WHEN id = ? THEN ?")
-		statusArgs = append(statusArgs, chunk.ID, fmt.Sprintf("%d", chunk.Status))
-	}
-
-	// Build IN clause placeholders
-	inPlaceholders := make([]string, len(ids))
-	for i := range ids {
-		inPlaceholders[i] = "?"
-	}
-
-	// Combine args in correct order: content, is_enabled, tag_id, flags, status, then IN clause
-	var args []interface{}
-	args = append(args, contentArgs...)
-	args = append(args, isEnabledArgs...)
-	args = append(args, tagIDArgs...)
-	args = append(args, flagsArgs...)
-	args = append(args, statusArgs...)
-	for _, id := range ids {
-		args = append(args, id)
-	}
-
-	isPostgres := r.db.Dialector.Name() == "postgres"
-
-	var sql string
-	if isPostgres {
-		sql = fmt.Sprintf(`
-			UPDATE chunks SET
-				content = CASE %s END,
-				is_enabled = (CASE %s END)::boolean,
-				tag_id = CASE %s END,
-				flags = (CASE %s END)::integer,
-				status = (CASE %s END)::integer,
-				updated_at = NOW()
-			WHERE id IN (%s)
-		`,
-			strings.Join(contentCases, " "),
-			strings.Join(isEnabledCases, " "),
-			strings.Join(tagIDCases, " "),
-			strings.Join(flagsCases, " "),
-			strings.Join(statusCases, " "),
-			strings.Join(inPlaceholders, ","),
-		)
-	} else {
-		sql = fmt.Sprintf(`
-			UPDATE chunks SET
-				content = CASE %s END,
-				is_enabled = CASE %s END,
-				tag_id = CASE %s END,
-				flags = CASE %s END,
-				status = CASE %s END,
-				updated_at = datetime('now')
-			WHERE id IN (%s)
-		`,
-			strings.Join(contentCases, " "),
-			strings.Join(isEnabledCases, " "),
-			strings.Join(tagIDCases, " "),
-			strings.Join(flagsCases, " "),
-			strings.Join(statusCases, " "),
-			strings.Join(inPlaceholders, ","),
+// updateChunksPostgres issues a single UPDATE ... FROM (VALUES ...) statement.
+// Every value is cast explicitly so PostgreSQL can type the VALUES columns
+// without inspecting the bind parameters.
+func updateChunksPostgres(tx *gorm.DB, chunks []*types.Chunk) error {
+	rows := make([]string, 0, len(chunks))
+	args := make([]interface{}, 0, len(chunks)*6)
+	for _, chunk := range chunks {
+		rows = append(rows, "(?::varchar, ?::text, ?::boolean, ?::varchar, ?::integer, ?::integer)")
+		args = append(args,
+			chunk.ID,
+			common.CleanInvalidUTF8(chunk.Content),
+			chunk.IsEnabled,
+			chunk.TagID,
+			int(chunk.Flags),
+			chunk.Status,
 		)
 	}
 
-	return r.db.WithContext(ctx).Exec(sql, args...).Error
+	sql := fmt.Sprintf(`
+		UPDATE chunks AS c SET
+			content = v.content,
+			is_enabled = v.is_enabled,
+			tag_id = v.tag_id,
+			flags = v.flags,
+			status = v.status,
+			updated_at = NOW()
+		FROM (VALUES %s) AS v(id, content, is_enabled, tag_id, flags, status)
+		WHERE c.id = v.id
+	`, strings.Join(rows, ",\n"))
+
+	return tx.Exec(sql, args...).Error
+}
+
+// updateChunksRowByRow updates each chunk with its own statement. GORM sets
+// updated_at automatically for map-based Updates, which also sidesteps the
+// NOW() vs datetime('now') dialect difference.
+func updateChunksRowByRow(tx *gorm.DB, chunks []*types.Chunk) error {
+	for _, chunk := range chunks {
+		err := tx.Unscoped().Model(&types.Chunk{}).
+			Where("id = ?", chunk.ID).
+			Updates(map[string]interface{}{
+				"content":    common.CleanInvalidUTF8(chunk.Content),
+				"is_enabled": chunk.IsEnabled,
+				"tag_id":     chunk.TagID,
+				"flags":      int(chunk.Flags),
+				"status":     chunk.Status,
+			}).Error
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// UpdateChunkFieldsByIDs sets the same column values on every listed chunk
+// with one UPDATE per batch of IDs. Use it for uniform state transitions
+// (for example flipping status after indexing) instead of UpdateChunks, which
+// has to ship every row's content back to the database.
+//
+// fields maps column names to values. updated_at is set automatically.
+func (r *chunkRepository) UpdateChunkFieldsByIDs(
+	ctx context.Context, tenantID uint64, ids []string, fields map[string]interface{},
+) error {
+	if len(ids) == 0 || len(fields) == 0 {
+		return nil
+	}
+	updates := make(map[string]interface{}, len(fields)+1)
+	for column, value := range fields {
+		updates[column] = value
+	}
+	if _, ok := updates["updated_at"]; !ok {
+		updates["updated_at"] = time.Now().UTC()
+	}
+
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for start := 0; start < len(ids); start += updateByIDsBatchSize {
+			end := start + updateByIDsBatchSize
+			if end > len(ids) {
+				end = len(ids)
+			}
+			err := tx.Model(&types.Chunk{}).
+				Where("tenant_id = ? AND id IN ?", tenantID, ids[start:end]).
+				Updates(updates).Error
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // DeleteChunk deletes a chunk by its ID
@@ -460,11 +691,68 @@ func (r *chunkRepository) DeleteChunks(ctx context.Context, tenantID uint64, ids
 	return nil
 }
 
-// DeleteChunksByKnowledgeID deletes all chunks for a knowledge ID
+// DeleteChunksByKnowledgeID soft-deletes all active chunks for a knowledge ID.
+// The rows remain available for recovery until a later successful replacement
+// proves that a newer chunk with the same document position is now active.
 func (r *chunkRepository) DeleteChunksByKnowledgeID(ctx context.Context, tenantID uint64, knowledgeID string) error {
 	return r.db.WithContext(ctx).Where(
 		"tenant_id = ? AND knowledge_id = ?", tenantID, knowledgeID,
 	).Delete(&types.Chunk{}).Error
+}
+
+// PurgeSupersededChunksByKnowledgeID permanently removes only soft-deleted
+// chunks that have an active replacement from a later parse at the same
+// document position and chunk type. This intentionally does not purge an
+// arbitrary soft-deleted row: a user-deleted chunk, or a row from a failed or
+// cancelled replacement, remains recoverable until a successful replacement
+// supersedes it.
+//
+// The revision snapshots belong to the obsolete chunk ID and are removed in
+// the same transaction. SQLite's chunk_images projection is maintained by its
+// existing DELETE trigger; other stores have already removed their indexes
+// before this method is called.
+func (r *chunkRepository) PurgeSupersededChunksByKnowledgeID(
+	ctx context.Context, tenantID uint64, knowledgeID string,
+) (int64, error) {
+	var chunkIDs []string
+	var purged int64
+
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// A replacement must have been created after the previous row was
+		// soft-deleted. Comparing against deleted_at avoids treating a manual
+		// delete as superseded merely because an older live chunk has the same
+		// index. COALESCE keeps legacy NULL chunk_type rows comparable.
+		if err := tx.Unscoped().Model(&types.Chunk{}).Where(
+			`chunks.tenant_id = ? AND chunks.knowledge_id = ?
+				AND chunks.deleted_at IS NOT NULL
+				AND EXISTS (
+					SELECT 1 FROM chunks AS replacement
+					WHERE replacement.tenant_id = chunks.tenant_id
+						AND replacement.knowledge_id = chunks.knowledge_id
+						AND replacement.deleted_at IS NULL
+						AND replacement.chunk_index = chunks.chunk_index
+						AND COALESCE(replacement.chunk_type, '') = COALESCE(chunks.chunk_type, '')
+						AND replacement.created_at >= chunks.deleted_at
+				)`,
+			tenantID, knowledgeID,
+		).Pluck("chunks.id", &chunkIDs).Error; err != nil {
+			return err
+		}
+		if len(chunkIDs) == 0 {
+			return nil
+		}
+
+		if err := tx.Where("chunk_id IN ?", chunkIDs).Delete(&types.ChunkRevision{}).Error; err != nil {
+			return err
+		}
+		result := tx.Unscoped().Where("id IN ?", chunkIDs).Delete(&types.Chunk{})
+		if result.Error != nil {
+			return result.Error
+		}
+		purged = result.RowsAffected
+		return nil
+	})
+	return purged, err
 }
 
 // ListImageInfoByKnowledgeIDs returns non-empty image_info values for the given knowledge IDs.
@@ -492,7 +780,7 @@ func (r *chunkRepository) DeleteByKnowledgeList(ctx context.Context, tenantID ui
 func (r *chunkRepository) MoveChunksByKnowledgeID(ctx context.Context, tenantID uint64, knowledgeID string, targetKBID string) error {
 	return r.db.WithContext(ctx).Model(&types.Chunk{}).
 		Where("tenant_id = ? AND knowledge_id = ?", tenantID, knowledgeID).
-		Update("knowledge_base_id", targetKBID).Error
+		Updates(map[string]any{"knowledge_base_id": targetKBID, "tag_id": ""}).Error
 }
 
 // DeleteChunksByTagID deletes all chunks with the specified tag ID
@@ -673,33 +961,29 @@ func (r *chunkRepository) FindFAQChunkWithDuplicateQuestion(
 		return nil, nil
 	}
 
+	// Every non-deleted status counts, including ChunkStatusStored: a chunk that
+	// is written but not yet indexed is a sibling create still in flight, and
+	// skipping it lets a retried request insert a second row for the same
+	// question. Soft-deleted rows are excluded by GORM.
 	db := r.db.WithContext(ctx).
 		Select("id, metadata").
-		Where("tenant_id = ? AND knowledge_base_id = ? AND chunk_type = ? AND status = ? AND id != ?",
-			tenantID, kbID, types.ChunkTypeFAQ, types.ChunkStatusIndexed, excludeChunkID)
+		Where("tenant_id = ? AND knowledge_base_id = ? AND chunk_type = ? AND status IN (?) AND id != ?",
+			tenantID, kbID, types.ChunkTypeFAQ,
+			[]int{
+				int(types.ChunkStatusDefault),
+				int(types.ChunkStatusStored),
+				int(types.ChunkStatusIndexed),
+			},
+			excludeChunkID)
 
-	switch r.db.Name() {
-	case "mysql":
-		// MySQL 5.7+: JSON_EXTRACT for standard_question, JSON_CONTAINS for similar_questions
-		parts := []string{
-			"JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.standard_question')) IN ?",
-		}
-		args := []interface{}{questions}
-		for _, q := range questions {
-			parts = append(parts,
-				"JSON_CONTAINS(metadata, ?, '$.similar_questions')")
-			jsonVal, _ := json.Marshal(q)
-			args = append(args, string(jsonVal))
-		}
-		db = db.Where(strings.Join(parts, " OR "), args...)
-	case "postgres":
+	if dialect.IsPostgres(r.db) {
 		db = db.Where(
 			"(metadata->>'standard_question' IN ? OR EXISTS ("+
 				"SELECT 1 FROM jsonb_array_elements_text("+
 				"COALESCE(metadata->'similar_questions', '[]'::jsonb)) elem "+
 				"WHERE elem.value IN ?))",
 			questions, questions)
-	default: // sqlite
+	} else {
 		db = db.Where(
 			"(json_extract(metadata, '$.standard_question') IN ? OR EXISTS ("+
 				"SELECT 1 FROM json_each("+
@@ -826,7 +1110,7 @@ func (r *chunkRepository) UpdateChunkFlagsBatch(
 	}
 
 	nowFunc := "NOW()"
-	if r.db.Dialector.Name() == "sqlite" {
+	if dialect.IsSQLite(r.db) {
 		nowFunc = "datetime('now')"
 	}
 	sql := fmt.Sprintf(`
@@ -860,35 +1144,27 @@ func (r *chunkRepository) UpdateChunkFieldsByTagID(
 	newTagID *string,
 	excludeIDs []string,
 ) ([]string, error) {
-	// First, get the IDs of chunks that will be affected (for is_enabled sync)
+	if isEnabled == nil && setFlags == 0 && clearFlags == 0 && newTagID == nil {
+		return nil, nil
+	}
+	// Return every affected entry, including tag-only and flag-only changes.
+	// Callers use these IDs for index synchronization and subsequent patches.
 	var affectedIDs []string
-	if isEnabled != nil {
-		var chunks []*types.Chunk
-		query := r.db.WithContext(ctx).
-			Select("id").
-			Where("tenant_id = ? AND knowledge_base_id = ? AND chunk_type = ?",
-				tenantID, kbID, types.ChunkTypeFAQ)
-		if tagID != "" {
-			query = query.Where("tag_id = ?", tagID)
-		}
-
-		if len(excludeIDs) > 0 {
-			query = query.Where("id NOT IN ?", excludeIDs)
-		}
-
-		// Only get chunks that need to change
-		query = query.Where("is_enabled != ?", *isEnabled)
-		if err := query.Find(&chunks).Error; err != nil {
-			return nil, err
-		}
-		for _, c := range chunks {
-			affectedIDs = append(affectedIDs, c.ID)
-		}
+	selection := r.db.WithContext(ctx).Model(&types.Chunk{}).
+		Where("tenant_id = ? AND knowledge_base_id = ? AND chunk_type = ?", tenantID, kbID, types.ChunkTypeFAQ)
+	if tagID != "" {
+		selection = selection.Where("tag_id = ?", tagID)
+	}
+	if len(excludeIDs) > 0 {
+		selection = selection.Where("id NOT IN ?", excludeIDs)
+	}
+	if err := selection.Pluck("id", &affectedIDs).Error; err != nil {
+		return nil, err
 	}
 
 	// Build update query
 	updates := map[string]interface{}{
-		"updated_at": time.Now(),
+		"updated_at": time.Now().UTC(),
 	}
 
 	if isEnabled != nil {
@@ -1135,13 +1411,8 @@ func (r *chunkRepository) ListRecommendedFAQChunks(
 	}
 	query = query.Where("("+strings.Join(scopeClauses, " OR ")+")", scopeArgs...)
 
-	orderClause := "RANDOM()"
-	if r.db.Dialector.Name() == "mysql" {
-		orderClause = "RAND()"
-	}
-
 	if err := query.
-		Order(orderClause).
+		Order("RANDOM()").
 		Limit(limit).
 		Find(&chunks).Error; err != nil {
 		return nil, err
@@ -1181,33 +1452,22 @@ func (r *chunkRepository) ListRecentDocumentChunksWithQuestions(
 		baseQuery = baseQuery.Where("knowledge_base_id IN ?", kbIDs)
 	}
 
-	orderClause := "RANDOM()"
-	if r.db.Dialector.Name() == "mysql" {
-		orderClause = "RAND()"
-	}
-
 	// Query chunks that have non-empty generated_questions in metadata
-	switch r.db.Name() {
-	case "postgres":
+	if dialect.IsPostgres(r.db) {
 		if err := baseQuery.
-			Where("metadata IS NOT NULL AND metadata::text != '{}' AND jsonb_array_length(COALESCE(metadata->'generated_questions', '[]'::jsonb)) > 0").
-			Order(orderClause).
+			Where(
+				"metadata IS NOT NULL AND metadata::text != '{}' AND " +
+					"jsonb_array_length(COALESCE(metadata->'generated_questions', '[]'::jsonb)) > 0",
+			).
+			Order("RANDOM()").
 			Limit(limit).
 			Find(&chunks).Error; err != nil {
 			return nil, err
 		}
-	case "mysql":
-		if err := baseQuery.
-			Where("metadata IS NOT NULL AND JSON_LENGTH(JSON_EXTRACT(metadata, '$.generated_questions')) > 0").
-			Order(orderClause).
-			Limit(limit).
-			Find(&chunks).Error; err != nil {
-			return nil, err
-		}
-	default: // sqlite
+	} else {
 		if err := baseQuery.
 			Where("metadata IS NOT NULL AND json_array_length(json_extract(metadata, '$.generated_questions')) > 0").
-			Order(orderClause).
+			Order("RANDOM()").
 			Limit(limit).
 			Find(&chunks).Error; err != nil {
 			return nil, err
@@ -1215,4 +1475,18 @@ func (r *chunkRepository) ListRecentDocumentChunksWithQuestions(
 	}
 
 	return chunks, nil
+}
+
+func (r *chunkRepository) ListAllChunksByKnowledgeID(
+	ctx context.Context,
+	tenantID uint64,
+	knowledgeID string,
+) ([]*types.Chunk, error) {
+	var chunks []*types.Chunk
+	err := r.db.WithContext(ctx).
+		Where("tenant_id = ? AND knowledge_id = ?", tenantID, knowledgeID).
+		Order("id ASC").
+		Find(&chunks).
+		Error
+	return chunks, err
 }

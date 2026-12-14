@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/logger"
+	"github.com/Tencent/WeKnora/internal/models/api"
 	"github.com/Tencent/WeKnora/internal/models/utils/ollama"
 	"github.com/Tencent/WeKnora/internal/types"
 	secutils "github.com/Tencent/WeKnora/internal/utils"
@@ -36,6 +37,7 @@ func NewOllamaChat(config *ChatConfig, ollamaService *ollama.OllamaService) (*Ol
 func (c *OllamaChat) convertMessages(messages []Message) []ollamaapi.Message {
 	ollamaMessages := make([]ollamaapi.Message, 0, len(messages))
 	for _, msg := range messages {
+		msg = api.NeutralizeMessageSpecialTokens(msg)
 		msgOllama := ollamaapi.Message{
 			Role:      msg.Role,
 			Content:   msg.Content,
@@ -43,9 +45,36 @@ func (c *OllamaChat) convertMessages(messages []Message) []ollamaapi.Message {
 		}
 		if msg.Role == "tool" {
 			msgOllama.ToolName = msg.Name
+			if _, err := strconv.Atoi(msg.ToolCallID); err != nil {
+				msgOllama.ToolCallID = msg.ToolCallID
+			}
 		}
-		if len(msg.Images) > 0 && msg.Role == "user" {
-			for _, imgURL := range msg.Images {
+		// The agent builds multimodal turns as MultiContent parts, the shape
+		// every remote protocol prefers, and only the older callers fill
+		// Images. Reading just Images dropped both the text and the pictures
+		// of such a turn: Ollama answered about nothing, without an error.
+		images := msg.Images
+		if len(msg.MultiContent) > 0 {
+			// Copy first: appending to the caller's slice could write into
+			// its spare capacity and leak an image into another message.
+			images = append([]string(nil), msg.Images...)
+			var text strings.Builder
+			for _, part := range msg.MultiContent {
+				switch part.Type {
+				case "text":
+					text.WriteString(part.Text)
+				case "image_url":
+					if part.ImageURL != nil && part.ImageURL.URL != "" {
+						images = append(images, part.ImageURL.URL)
+					}
+				}
+			}
+			if msgOllama.Content == "" {
+				msgOllama.Content = text.String()
+			}
+		}
+		if len(images) > 0 && msg.Role == "user" {
+			for _, imgURL := range images {
 				if imgData := resolveImageForOllama(imgURL); imgData != nil {
 					msgOllama.Images = append(msgOllama.Images, imgData)
 				}
@@ -59,7 +88,7 @@ func (c *OllamaChat) convertMessages(messages []Message) []ollamaapi.Message {
 // resolveImageForOllama resolves an image URL into raw bytes for Ollama.
 // Handles local serving paths (/files/...), data URIs, and remote HTTP URLs.
 func resolveImageForOllama(imageURL string) ollamaapi.ImageData {
-	if data := resolveImageURLForOllama(imageURL); data != nil {
+	if data := api.ResolveImageURLForOllama(imageURL); data != nil {
 		return data
 	}
 	if strings.HasPrefix(imageURL, "http://") || strings.HasPrefix(imageURL, "https://") {
@@ -97,19 +126,24 @@ func (c *OllamaChat) buildChatRequest(messages []Message, opts *ChatOptions, isS
 		Options:  make(map[string]interface{}),
 	}
 
+	// Keep request-scoped notices out of the system prefix and stored history.
+	if opts != nil && opts.RuntimeNotice != "" {
+		chatReq.Messages = append(chatReq.Messages, ollamaapi.Message{Role: "user", Content: opts.RuntimeNotice})
+	}
+
 	// 添加可选参数
 	if opts != nil {
 		chatReq.Options["temperature"] = opts.Temperature
 		if opts.TopP > 0 {
 			chatReq.Options["top_p"] = opts.TopP
 		}
-		if opts.MaxTokens > 0 {
-			chatReq.Options["num_predict"] = opts.MaxTokens
+		if budget := opts.CompletionBudget(); budget > 0 {
+			chatReq.Options["num_predict"] = budget
 		}
-		if opts.Thinking != nil {
-			chatReq.Think = &ollamaapi.ThinkValue{
-				Value: *opts.Thinking,
-			}
+		if level, requested := opts.Reasoning(); requested {
+			// Ollama accepts a boolean switch; graded levels only exist for a
+			// few models, so they collapse to on/off here.
+			chatReq.Think = &ollamaapi.ThinkValue{Value: level.Enabled()}
 		}
 		if len(opts.Format) > 0 {
 			chatReq.Format = opts.Format
@@ -138,6 +172,7 @@ func (c *OllamaChat) Chat(ctx context.Context, messages []Message, opts *ChatOpt
 	var responseContent string
 	var toolCalls []types.LLMToolCall
 	var promptTokens, completionTokens int
+	var finishReason string
 
 	// 使用 Ollama 客户端发送请求
 	err := c.ollamaService.Chat(ctx, chatReq, func(resp ollamaapi.ChatResponse) error {
@@ -147,11 +182,18 @@ func (c *OllamaChat) Chat(ctx context.Context, messages []Message, opts *ChatOpt
 			responseContent = resp.Message.Thinking
 		}
 		toolCalls = c.toolCallTo(resp.Message.ToolCalls)
+		// done_reason 是 "stop" / "length" 等；不透传的话调用方分不清拒答和
+		// num_predict 打满导致的截断（图谱抽取据此决定跳过还是重试）。
+		if resp.DoneReason != "" {
+			finishReason = resp.DoneReason
+		}
 
-		// 获取token计数
+		// 获取token计数。eval_count 本身就是回答的 token 数，不含 prompt
+		// (https://github.com/ollama/ollama/blob/main/docs/api.md)，所以不能再
+		// 减去 prompt_eval_count —— 流式分支一直是直接采用的，这里对齐它。
 		if resp.EvalCount > 0 {
 			promptTokens = resp.PromptEvalCount
-			completionTokens = resp.EvalCount - promptTokens
+			completionTokens = resp.EvalCount
 		}
 
 		return nil
@@ -166,12 +208,13 @@ func (c *OllamaChat) Chat(ctx context.Context, messages []Message, opts *ChatOpt
 		TotalTokens:      promptTokens + completionTokens,
 	}
 	usage.MarkPromptCacheUnsupported()
-	logUsage(ctx, c.modelName, &usage)
+	api.LogUsage(ctx, c.modelName, &usage)
 
 	return &types.ChatResponse{
-		Content:   responseContent,
-		ToolCalls: toolCalls,
-		Usage:     usage,
+		Content:      responseContent,
+		ToolCalls:    toolCalls,
+		FinishReason: finishReason,
+		Usage:        usage,
 	}, nil
 }
 
@@ -199,16 +242,17 @@ func (c *OllamaChat) ChatStream(
 	go func() {
 		defer close(streamChan)
 
-		var thinking thinkingEmitter
+		var thinking api.ThinkingEmitter
+		var toolCalls []ollamaapi.ToolCall
 		err := c.ollamaService.Chat(ctx, chatReq, func(resp ollamaapi.ChatResponse) error {
 			// 发送思考内容（支持 Qwen3、DeepSeek 等推理模型）
 			if resp.Message.Thinking != "" {
-				thinking.emit(streamChan, resp.Message.Thinking)
+				thinking.Emit(streamChan, resp.Message.Thinking)
 			}
 
 			if resp.Message.Content != "" {
 				// 思考阶段结束后，发送思考完成事件
-				thinking.finish(streamChan)
+				thinking.Finish(streamChan)
 				streamChan <- types.StreamResponse{
 					ResponseType: types.ResponseTypeAnswer,
 					Content:      resp.Message.Content,
@@ -217,6 +261,7 @@ func (c *OllamaChat) ChatStream(
 			}
 
 			if len(resp.Message.ToolCalls) > 0 {
+				toolCalls = append(toolCalls, resp.Message.ToolCalls...)
 				streamChan <- types.StreamResponse{
 					ResponseType: types.ResponseTypeToolCall,
 					ToolCalls:    c.toolCallTo(resp.Message.ToolCalls),
@@ -245,7 +290,7 @@ func (c *OllamaChat) ChatStream(
 								Done:         false,
 								Data: map[string]interface{}{
 									"source":       "thinking_tool",
-									"tool_call_id": tooli2s(tc.Function.Index),
+									"tool_call_id": ollamaToolCallID(tc),
 								},
 							}
 						}
@@ -263,11 +308,17 @@ func (c *OllamaChat) ChatStream(
 					}
 					usage.MarkPromptCacheUnsupported()
 				}
-				logUsage(ctx, c.modelName, usage)
+				api.LogUsage(ctx, c.modelName, usage)
+				// Ollama sends batches of complete calls. The Agent uses the
+				// last nonempty snapshot, so finish with every call in order.
 				streamChan <- types.StreamResponse{
 					ResponseType: types.ResponseTypeAnswer,
 					Done:         true,
 					Usage:        usage,
+					ToolCalls:    c.toolCallTo(toolCalls),
+					// 与非流式分支一致：透传 done_reason，否则 num_predict 打满
+					// 的截断在流式里看起来像正常结束。
+					FinishReason: resp.DoneReason,
 				}
 			}
 
@@ -326,40 +377,28 @@ func (c *OllamaChat) toolFrom(tools []Tool) ollamaapi.Tools {
 	return ollamaTools
 }
 
-// toolTo 将 Ollama 的 Tool 转换为本模块的 Tool
-func (c *OllamaChat) toolTo(ollamaTools ollamaapi.Tools) []Tool {
-	if len(ollamaTools) == 0 {
-		return nil
-	}
-	tools := make([]Tool, 0, len(ollamaTools))
-	for _, tool := range ollamaTools {
-		paramsBytes, _ := json.Marshal(tool.Function.Parameters)
-		tools = append(tools, Tool{
-			Type: tool.Type,
-			Function: FunctionDef{
-				Name:        tool.Function.Name,
-				Description: tool.Function.Description,
-				Parameters:  paramsBytes,
-			},
-		})
-	}
-	return tools
-}
-
 // toolCallFrom 将本模块的 ToolCall 转换为 Ollama 的 ToolCall
 func (c *OllamaChat) toolCallFrom(toolCalls []ToolCall) []ollamaapi.ToolCall {
 	if len(toolCalls) == 0 {
 		return nil
 	}
 	ollamaToolCalls := make([]ollamaapi.ToolCall, 0, len(toolCalls))
-	for _, tc := range toolCalls {
+	for i, tc := range toolCalls {
 		args := ollamaapi.NewToolCallFunctionArguments()
 		if tc.Function.Arguments != "" {
 			_ = args.UnmarshalJSON([]byte(tc.Function.Arguments))
 		}
+		// Numeric IDs came from older adapters that used the function index.
+		// Native Ollama IDs must instead travel in the wire ID field.
+		index, err := strconv.Atoi(tc.ID)
+		var id string
+		if err != nil {
+			index, id = i, tc.ID
+		}
 		ollamaToolCalls = append(ollamaToolCalls, ollamaapi.ToolCall{
+			ID: id,
 			Function: ollamaapi.ToolCallFunction{
-				Index:     tools2i(tc.ID),
+				Index:     index,
 				Name:      tc.Function.Name,
 				Arguments: args,
 			},
@@ -377,7 +416,7 @@ func (c *OllamaChat) toolCallTo(ollamaToolCalls []ollamaapi.ToolCall) []types.LL
 	for _, tc := range ollamaToolCalls {
 		argsBytes, _ := json.Marshal(tc.Function.Arguments)
 		toolCalls = append(toolCalls, types.LLMToolCall{
-			ID:   tooli2s(tc.Function.Index),
+			ID:   ollamaToolCallID(tc),
 			Type: "function",
 			Function: types.FunctionCall{
 				Name:      tc.Function.Name,
@@ -388,11 +427,9 @@ func (c *OllamaChat) toolCallTo(ollamaToolCalls []ollamaapi.ToolCall) []types.LL
 	return toolCalls
 }
 
-func tooli2s(i int) string {
-	return strconv.Itoa(i)
-}
-
-func tools2i(s string) int {
-	i, _ := strconv.Atoi(s)
-	return i
+func ollamaToolCallID(call ollamaapi.ToolCall) string {
+	if call.ID != "" {
+		return call.ID
+	}
+	return strconv.Itoa(call.Function.Index)
 }

@@ -54,7 +54,12 @@
                 <button type="button" class="faq-import-trigger"
                   :aria-label="$t('faqManager.import.recentResult')"
                   @click.stop="importResultExpanded = !importResultExpanded">
-                  <t-icon name="check-circle-filled" size="16px" />
+                  <t-icon
+                    v-if="importResultBadge"
+                    :name="importResultBadge.icon"
+                    :style="{ color: importResultBadge.color }"
+                    size="16px"
+                  />
                 </button>
                 <div class="faq-import-panel">
                   <div class="faq-import-strip faq-import-strip--result faq-import-strip--panel">
@@ -107,99 +112,38 @@
               </template>
             </t-input>
             <div class="faq-filter-bar__filters">
-              <t-popup v-model:visible="tagFilterPanelVisible" trigger="click" placement="bottom-left"
-                overlay-class-name="tag-filter-popup" :overlay-inner-style="{ padding: 0 }">
-                <template #content>
-                  <div class="tag-filter-panel" @click.stop>
-                    <div class="tag-filter-panel__header">
-                      <div class="tag-filter-panel__title">
-                        <span>{{ $t('knowledgeBase.tagFilterTitle') }}</span>
-                        <span class="tag-filter-panel__count">({{ sidebarCategoryCount }})</span>
-                      </div>
-                    </div>
-                    <div class="tag-search-bar">
-                      <t-input v-model.trim="tagSearchQuery" size="small"
-                        :placeholder="$t('knowledgeBase.tagSearchPlaceholder')" clearable>
-                        <template #prefix-icon>
-                          <t-icon name="search" size="14px" />
-                        </template>
-                      </t-input>
-                    </div>
-                    <div class="tag-filter-panel__body">
-                      <template v-if="tagLoading && !sidebarTags.length">
-                        <div class="tag-filter-chips">
-                          <div v-for="n in 8" :key="'skel-tag-' + n" class="tag-filter-chip-skeleton">
-                            <t-skeleton animation="gradient"
-                              :row-col="[{ width: '56px', height: '24px', type: 'rect' }]" />
-                          </div>
-                        </div>
-                      </template>
-                      <template v-else>
-                        <div class="tag-filter-chips">
-                          <button
-                            v-for="tag in sidebarTags"
-                            :key="tag.id"
-                            type="button"
-                            class="tag-filter-chip"
-                            :class="{ active: isTagFilterActive(tag.id) }"
-                            :title="`${tag.name} (${tag.chunk_count || 0})`"
-                            @click="handleTagRowClick(tag.id)"
-                          >
-                            <span class="tag-filter-chip__label">{{ tag.name }}</span>
-                            <span class="tag-filter-chip__count">{{ tag.chunk_count || 0 }}</span>
-                          </button>
-                        </div>
-                        <div v-if="!sidebarTags.length" class="tag-empty-state">
-                          {{ $t('knowledgeBase.tagEmptyResult') }}
-                        </div>
-                        <div v-if="tagHasMore" class="tag-load-more">
-                          <t-button variant="text" size="small" :loading="tagLoadingMore" @click.stop="loadTags()">
-                            {{ $t('tenant.loadMore') }}
-                          </t-button>
-                        </div>
-                      </template>
-                    </div>
-                    <div v-if="canEdit" class="tag-filter-panel__footer">
-                      <t-button variant="text" size="small" class="tag-manage-link" @click="openTagManageDrawer">
-                        {{ $t('knowledgeBase.tagManageLink') }}
-                      </t-button>
-                    </div>
-                  </div>
-                </template>
-                <div class="doc-filter-field">
-                  <button type="button" class="doc-tag-filter-trigger doc-filter-field__control"
-                    :class="{ open: tagFilterPanelVisible, 'is-placeholder': isTagFilterPlaceholder }"
-                    :aria-label="$t('knowledgeBase.tagFilterTitle')"
-                    :title="activeTagFilterTitle"
-                    @mouseenter="tagFilterTriggerHover = true"
-                    @mouseleave="tagFilterTriggerHover = false">
-                    <span class="doc-tag-filter-trigger__prefix" aria-hidden="true">
-                      <t-icon name="discount" size="16px" />
-                    </span>
-                    <span class="doc-tag-filter-trigger__label">{{ activeTagFilterLabel }}</span>
-                    <span class="doc-tag-filter-trigger__suffix">
-                      <span
-                        v-if="showTagFilterClear"
-                        class="t-input__suffix t-input__suffix-icon t-input__clear"
-                        :aria-label="$t('common.clear')"
-                        @click.stop="clearTagFilter"
-                        @mousedown.stop
-                      >
-                        <t-icon name="close-circle-filled" class="t-input__suffix-clear" />
-                      </span>
-                      <t-icon
-                        v-else
-                        name="chevron-down"
-                        size="16px"
-                        class="doc-tag-filter-trigger__caret"
-                        :class="{ open: tagFilterPanelVisible }"
-                      />
-                    </span>
-                  </button>
-                </div>
-              </t-popup>
+              <KnowledgeTagFilter v-model:search="tagSearchQuery" v-model:cleared="tagFilterCleared"
+                :tags="tagList" :selected-ids="selectedTagIds" :total="tagTotal"
+                :loading="tagLoading" :loading-more="tagLoadingMore" :has-more="tagHasMore"
+                :can-manage="canEdit" variant="faq" @change="handleTagFilterChange"
+                @load-more="loadTags()" @manage="openTagManageDrawer" />
             </div>
             <div class="faq-filter-bar__trailing">
+              <div class="faq-view-toggle" role="group" :aria-label="$t('knowledgeBase.viewModeToggle')">
+                <t-tooltip :content="$t('knowledgeBase.viewModeGrid')" placement="top">
+                  <button type="button" :class="{ active: viewMode === 'grid' }"
+                    :aria-label="$t('knowledgeBase.viewModeGrid')" :aria-pressed="viewMode === 'grid'"
+                    @click="viewMode = 'grid'">
+                    <t-icon name="view-module" size="16px" />
+                  </button>
+                </t-tooltip>
+                <t-tooltip :content="$t('knowledgeBase.viewModeList')" placement="top">
+                  <button type="button" :class="{ active: viewMode === 'list' }"
+                    :aria-label="$t('knowledgeBase.viewModeList')" :aria-pressed="viewMode === 'list'"
+                    @click="viewMode = 'list'">
+                    <t-icon name="view-list" size="16px" />
+                  </button>
+                </t-tooltip>
+              </div>
+              <t-tooltip v-if="canSelectEntries" :content="$t(batchMode ? 'common.cancel' : 'menu.batchManage')" placement="top">
+                <t-button variant="text" theme="default" class="content-bar-icon-btn faq-batch-toggle"
+                  size="small" :class="{ active: batchMode }" :aria-pressed="batchMode"
+                  :disabled="batchActionLoading"
+                  @click="toggleBatchMode">
+                  <template #icon><t-icon :name="batchMode ? 'close' : 'check-rectangle'" size="16px" /></template>
+                  {{ $t(batchMode ? 'common.cancel' : 'menu.batchManage') }}
+                </t-button>
+              </t-tooltip>
               <!-- 新建：新建条目 / 导入 -->
               <template v-if="faqCreateOptions.length">
                 <t-tooltip :content="$t('knowledgeEditor.faq.createGroup')" placement="top">
@@ -231,9 +175,11 @@
             </div>
           </div>
           <!-- Card List Container with Scroll -->
-          <div ref="scrollContainer" class="faq-scroll-container" @scroll="handleScroll">
+          <div ref="scrollContainer" class="faq-scroll-container"
+            :class="{ 'has-batch-bar': (batchMode || selectedRowKeys.length > 0) && canSelectEntries }" @scroll="handleScroll">
             <!-- FAQ 骨架屏 -->
-            <div v-if="loading && entries.length === 0" class="faq-skeleton-grid">
+            <div v-if="loading && entries.length === 0" class="faq-skeleton-grid"
+              :class="{ 'faq-skeleton-list': viewMode === 'list' }">
               <div v-for="n in 6" :key="'faq-skel-' + n" class="faq-card faq-card-skeleton">
                 <div class="faq-card-header">
                   <t-skeleton animation="gradient" :row-col="[{ width: '80%', height: '16px' }]" />
@@ -250,13 +196,18 @@
             </div>
             <!-- Card List -->
             <template v-else-if="entries.length > 0">
-              <div ref="cardListRef" class="faq-card-list">
+              <div v-if="viewMode === 'grid'" ref="cardListRef" class="faq-card-list">
                 <div v-for="entry in entries" :key="entry.id" class="faq-card"
-                  :class="{ 'selected': selectedRowKeys.includes(entry.id) }"
+                  :class="{ 'selected': selectedRowKeys.includes(entry.id), 'is-selectable': canSelectEntries }"
                   @click="handleCardSelect(entry.id, !selectedRowKeys.includes(entry.id))">
                   <!-- Card Header -->
                   <div class="faq-card-header">
                     <div class="faq-header-top">
+                      <div v-if="canSelectEntries && batchMode" class="faq-card-check" @click.stop>
+                        <t-checkbox :checked="selectedRowKeys.includes(entry.id)" :disabled="batchActionLoading"
+                          :aria-label="entry.standard_question"
+                          @change="(checked: boolean) => handleCardSelect(entry.id, checked)" />
+                      </div>
                       <div class="faq-question" :title="entry.standard_question">
                         {{ entry.standard_question }}
                       </div>
@@ -374,25 +325,6 @@
                       </template>
                     </div>
                     <div class="faq-card-status" @click.stop>
-                      <!-- 暂时隐藏推荐开关
-                      <t-tooltip
-                        :content="entry.is_recommended ? $t('knowledgeEditor.faq.recommendedEnabled') : $t('knowledgeEditor.faq.recommendedDisabled')"
-                        placement="top"
-                      >
-                        <div class="status-item-compact">
-                          <t-switch
-                            :key="`${entry.id}-recommended-${entry.is_recommended}`"
-                            size="small"
-                            :value="entry.is_recommended"
-                            :loading="!!entryRecommendedLoading[entry.id]"
-                            :disabled="!!entryRecommendedLoading[entry.id]"
-                            @click.stop
-                            @change="(value: boolean) => handleEntryRecommendedChange(entry, value)"
-                          />
-                          <span class="status-label">{{ $t('knowledgeEditor.faq.recommended') }}</span>
-                        </div>
-                      </t-tooltip>
-                      -->
                       <t-tooltip
                         :content="entry.is_enabled ? $t('knowledgeEditor.faq.statusEnabled') : $t('knowledgeEditor.faq.statusDisabled')"
                         placement="top">
@@ -403,6 +335,87 @@
                             @change="(value: boolean) => handleEntryStatusChange(entry, value)" />
                         </div>
                       </t-tooltip>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <!-- 列表与卡片共享数据、选择状态和操作 -->
+              <div v-else class="faq-entry-list">
+                <div v-for="entry in entries" :key="entry.id" class="faq-list-row"
+                  :class="{ selected: selectedRowKeys.includes(entry.id), 'is-selectable': canSelectEntries }"
+                  @click="handleCardSelect(entry.id, !selectedRowKeys.includes(entry.id))">
+                  <div v-if="canSelectEntries" class="faq-list-check" @click.stop>
+                    <t-checkbox :checked="selectedRowKeys.includes(entry.id)" :disabled="batchActionLoading"
+                      :aria-label="entry.standard_question"
+                      @change="(checked: boolean) => handleCardSelect(entry.id, checked)" />
+                  </div>
+                  <div class="faq-list-main">
+                    <button type="button" class="faq-list-question" :aria-expanded="!!entry.expanded"
+                      :aria-controls="`faq-list-details-${entry.id}`" @click.stop="entry.expanded = !entry.expanded">
+                      <span>{{ entry.standard_question }}</span>
+                      <t-icon :name="entry.expanded ? 'chevron-up' : 'chevron-down'" size="14px" />
+                    </button>
+                    <div class="faq-list-tag" @click.stop>
+                      <t-dropdown v-if="canEdit && tagList.length" :options="tagDropdownOptions" trigger="click"
+                        @click="(data: any) => handleEntryTagChange(entry.id, data.value as string)">
+                        <t-tag size="small" variant="light" :title="getTagName(entry.tag_id) || $t('knowledgeBase.untagged')">
+                          <span class="faq-list-tag-text">{{ getTagName(entry.tag_id) || $t('knowledgeBase.untagged') }}</span>
+                        </t-tag>
+                      </t-dropdown>
+                      <t-tag v-else size="small" variant="light"
+                        :title="getTagName(entry.tag_id) || $t('knowledgeBase.untagged')">
+                        <span class="faq-list-tag-text">{{ getTagName(entry.tag_id) || $t('knowledgeBase.untagged') }}</span>
+                      </t-tag>
+                    </div>
+                  </div>
+                  <div class="faq-list-meta">
+                    <div class="faq-list-counts">
+                      <span>{{ entry.similar_questions?.length || 0 }} {{ $t('knowledgeEditor.faq.similarQuestions') }}</span>
+                      <span>{{ entry.negative_questions?.length || 0 }} {{ $t('knowledgeEditor.faq.negativeQuestions') }}</span>
+                      <span>{{ entry.answers?.length || 0 }} {{ $t('knowledgeEditor.faq.answers') }}</span>
+                    </div>
+                    <div class="faq-list-updated">
+                      {{ $t('knowledgeBase.columnUpdatedAt') }} <time :datetime="entry.updated_at">{{ formatEntryDate(entry.updated_at) }}</time>
+                    </div>
+                  </div>
+                  <div class="faq-list-actions" @click.stop>
+                    <t-tooltip
+                      :content="entry.is_enabled ? $t('knowledgeEditor.faq.statusEnabled') : $t('knowledgeEditor.faq.statusDisabled')"
+                      placement="top">
+                      <t-switch size="small" :value="entry.is_enabled" :loading="!!entryStatusLoading[entry.id]"
+                        :disabled="!!entryStatusLoading[entry.id] || !canEdit"
+                        :aria-label="entry.is_enabled ? $t('knowledgeEditor.faq.statusEnabled') : $t('knowledgeEditor.faq.statusDisabled')"
+                        @change="(value: boolean) => handleEntryStatusChange(entry, value)" />
+                    </t-tooltip>
+                    <t-popup v-if="canManage" v-model="entry.showMore" overlayClassName="card-more-popup"
+                      trigger="click" destroy-on-close placement="bottom-right">
+                      <button type="button" class="card-more-btn faq-list-more" :aria-label="$t('knowledgeBase.columnActions')">
+                        <t-icon name="more" size="16px" />
+                      </button>
+                      <template #content>
+                        <div class="popup-menu" @click.stop>
+                          <div class="popup-menu-item" @click.stop="handleMenuEdit(entry)">
+                            <t-icon class="menu-icon" name="edit" />
+                            <span>{{ $t('common.edit') }}</span>
+                          </div>
+                          <div class="popup-menu-item delete" @click.stop="handleMenuDelete(entry)">
+                            <t-icon class="menu-icon" name="delete" />
+                            <span>{{ $t('common.delete') }}</span>
+                          </div>
+                        </div>
+                      </template>
+                    </t-popup>
+                  </div>
+                  <div v-if="entry.expanded" :id="`faq-list-details-${entry.id}`" class="faq-list-details" @click.stop>
+                    <div v-for="section in [
+                      { key: 'similarQuestions', values: entry.similar_questions },
+                      { key: 'negativeQuestions', values: entry.negative_questions },
+                      { key: 'answers', values: entry.answers },
+                    ].filter(section => section.values?.length)" :key="section.key" class="faq-list-detail-section">
+                      <div class="faq-list-detail-label">{{ $t(`knowledgeEditor.faq.${section.key}`) }}</div>
+                      <ul>
+                        <li v-for="(value, index) in section.values" :key="index">{{ value }}</li>
+                      </ul>
                     </div>
                   </div>
                 </div>
@@ -423,6 +436,16 @@
             <div v-if="hasMore === false && entries.length > 0" class="faq-no-more">
               {{ $t('common.noMoreData') }}
             </div>
+          </div>
+          <div class="faq-batch-bar-anchor">
+            <FAQBatchBar :count="selectedRowKeys.length" :enabled-count="selectedEnabledCount"
+              :disabled-count="selectedDisabledCount" :can-edit="canEdit" :can-manage="canManage"
+              :visible="batchMode"
+              :tag-loading="batchTagLoading" :status-action="batchStatusAction"
+              :delete-loading="batchDeleteLoading" @cancel="exitBatchMode" @select-loaded="selectLoadedEntries"
+              @batch-tag="openBatchTagDialog"
+              @enable="handleBatchStatusChange(true)" @disable="handleBatchStatusChange(false)"
+              @delete="handleBatchDelete" />
           </div>
         </div>
       </div>
@@ -452,7 +475,14 @@
             <!-- 相似问 -->
             <div class="setting-row vertical setting-row-optional setting-row-similar">
               <div class="setting-info">
-                <label class="optional-label">{{ $t('knowledgeEditor.faq.similarQuestions') }}</label>
+                <div class="setting-label-row">
+                  <label class="optional-label">{{ $t('knowledgeEditor.faq.similarQuestions') }}</label>
+                  <AssistantActionButton v-if="editorForm.standard_question.trim()"
+                    :label="$t('assistant.actions.suggestFaqQuestions')"
+                    :query="$t('assistant.prompts.suggestFaqQuestions', { count: Math.max(0, 10 - editorForm.similar_questions.length) })"
+                    :selection="faqAssistantSelection"
+                    :disabled="savingEntry || editorForm.similar_questions.length >= 10" />
+                </div>
                 <p class="desc optional-desc">{{ $t('knowledgeEditor.faq.similarQuestionsDesc') }}</p>
               </div>
               <div class="setting-control">
@@ -518,9 +548,15 @@
               <div class="setting-control">
                 <div class="textarea-container">
                   <div class="full-width-input-wrapper textarea-wrapper">
-                    <t-textarea v-model="answerInput" :placeholder="$t('knowledgeEditor.faq.answerPlaceholder')"
-                      :autosize="{ minRows: 3, maxRows: 6 }" class="full-width-textarea" @keydown.ctrl.enter="addAnswer"
-                      @keydown.meta.enter="addAnswer" />
+                    <div class="faq-answer-draft">
+                      <t-textarea v-model="answerInput" :placeholder="$t('knowledgeEditor.faq.answerPlaceholder')"
+                        :autosize="{ minRows: 3, maxRows: 6 }" class="full-width-textarea" @keydown.ctrl.enter="addAnswer"
+                        @keydown.meta.enter="addAnswer" />
+                      <AssistantActionButton v-if="editorForm.standard_question.trim()" class="faq-answer-action"
+                        :label="$t(answerInput.trim() ? 'assistant.actions.refineAnswer' : 'assistant.actions.writeAnswer')"
+                        :query="$t(answerInput.trim() ? 'assistant.prompts.refineFaqAnswer' : 'assistant.prompts.writeFaqAnswer')"
+                        :selection="faqAnswerSelection" :disabled="savingEntry || editorForm.answers.length >= 5" />
+                    </div>
                     <t-button theme="primary" variant="outline"
                       :disabled="!answerInput.trim() || editorForm.answers.length >= 5" @click="addAnswer"
                       class="add-item-btn" size="small">
@@ -711,7 +747,8 @@
                 <t-button theme="default" variant="outline" @click="batchTagDialogVisible = false">
                   {{ $t('common.cancel') }}
                 </t-button>
-                <t-button theme="primary" @click="handleBatchTag">
+                <t-button theme="primary" :loading="batchTagLoading" :disabled="batchActionLoading"
+                  @click="handleBatchTag">
                   {{ $t('common.confirm') }}
                 </t-button>
               </div>
@@ -852,13 +889,18 @@
 </template>
 
 <script setup lang="ts">
+import { useAssistantDataChange } from '@/utils/assistantDataChange'
+import AssistantActionButton from '@/components/assistant/AssistantActionButton.vue'
 import { ref, reactive, watch, onMounted, computed, nextTick, onUnmounted, h } from 'vue'
-import { MessagePlugin, DialogPlugin, Icon as TIcon } from 'tdesign-vue-next'
+import KnowledgeTagFilter from './KnowledgeTagFilter.vue'
+import { MessagePlugin, Icon as TIcon } from 'tdesign-vue-next'
+import { useConfirmDelete } from '@/components/settings/useConfirmDelete'
 import type { FormRules, FormInstanceFunctions } from 'tdesign-vue-next'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { useOrganizationStore } from '@/stores/organization'
+import { useChatResourcesStore } from '@/stores/chatResources'
 import {
   listFAQEntries,
   upsertFAQEntries,
@@ -871,7 +913,6 @@ import {
   listKnowledgeTags,
   updateFAQEntryTagBatch,
   getKnowledgeBaseById,
-  listKnowledgeBases,
   getFAQImportProgress,
   updateFAQImportResultDisplayStatus,
 } from '@/api/knowledge-base'
@@ -880,6 +921,7 @@ import Papa from 'papaparse'
 import FAQTagTooltip from '@/components/FAQTagTooltip.vue'
 import KBInfoPopover from '@/components/KBInfoPopover.vue'
 import KBSwitcherDropdown from '@/components/KBSwitcherDropdown.vue'
+import FAQBatchBar from './FAQBatchBar.vue'
 import KbTagManageDrawer from './KbTagManageDrawer.vue'
 import { useUIStore } from '@/stores/ui'
 
@@ -915,6 +957,7 @@ interface FAQEntryPayload {
   tag_name?: string
   is_enabled?: boolean
   is_recommended?: boolean
+  answer_strategy?: 'all' | 'random'
 }
 
 const props = defineProps<{
@@ -922,10 +965,12 @@ const props = defineProps<{
 }>()
 
 const { t } = useI18n()
+const confirmDelete = useConfirmDelete()
 const router = useRouter()
 const uiStore = useUIStore()
 const authStore = useAuthStore()
 const orgStore = useOrganizationStore()
+const chatResources = useChatResourcesStore()
 
 // Permission control: check if current user owns this KB or has edit/manage permission.
 //
@@ -941,7 +986,8 @@ const isOwner = computed(() => {
   const creatorId = (kbInfo.value as any).creator_id || ''
   const userId = authStore.user?.id || ''
   if (!creatorId) return false
-  return creatorId === userId
+  // A creator demoted to Viewer no longer manages it (access.CreatorRoleFloor).
+  return creatorId === userId && authStore.hasRole('contributor')
 })
 
 // Current KB's shared record (when accessed via organization share)
@@ -961,7 +1007,7 @@ const isViaShare = computed(() => !!currentSharedKb.value)
 // the KB. The backend's RBAC middleware authorizes based on the active
 // tenant, not on creator_id, so a creator viewing their own KB from a
 // different tenant context will be 403'd on write. Otherwise: KB creator
-// (any role) or tenant Admin+ in the home tenant.
+// (Contributor+) or tenant Admin+ in the home tenant.
 const canEdit = computed(() => {
   if (isViaShare.value) return orgStore.canEditKB(props.kbId, false)
   if (isOwner.value) return true
@@ -978,6 +1024,8 @@ const canManage = computed(() => {
   if (authStore.hasRole('admin')) return true
   return orgStore.canManageKB(props.kbId, false)
 })
+
+const canSelectEntries = computed(() => canEdit.value || canManage.value)
 
 const faqExportOptions = computed(() => [
   { content: t('knowledgeEditor.faqExport.exportCSV'), value: 'export_csv' },
@@ -1020,22 +1068,58 @@ const handleFaqAction = (data: { value: string }) => {
 const loading = ref(true)
 const loadingMore = ref(false)
 const entries = ref<FAQEntry[]>([])
+
+// 问答视图偏好独立保存，首次访问沿用卡片视图。
+type FAQViewMode = 'grid' | 'list'
+const FAQ_VIEW_MODE_KEY = 'weknora.kb.faq.viewMode'
+const initViewMode = (): FAQViewMode => {
+  try {
+    return localStorage.getItem(FAQ_VIEW_MODE_KEY) === 'list' ? 'list' : 'grid'
+  } catch {
+    return 'grid'
+  }
+}
+const viewMode = ref<FAQViewMode>(initViewMode())
+const batchMode = ref(false)
+const formatEntryDate = (value?: string) => {
+  if (!value) return '—'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return '—'
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+}
+
 const entryStatusLoading = reactive<Record<number, boolean>>({})
-const entryRecommendedLoading = reactive<Record<number, boolean>>({})
 const selectedRowKeys = ref<number[]>([])
+const batchDeleteLoading = ref(false)
+const batchTagLoading = ref(false)
+const batchStatusAction = ref<'enable' | 'disable' | null>(null)
+const selectedEntries = computed(() => {
+  const selectedIds = new Set(selectedRowKeys.value)
+  return entries.value.filter(entry => selectedIds.has(entry.id))
+})
+const selectedEnabledCount = computed(() => (
+  selectedEntries.value.filter(entry => entry.is_enabled !== false).length
+))
+const selectedDisabledCount = computed(() => selectedEntries.value.length - selectedEnabledCount.value)
+const batchActionLoading = computed(() => (
+  batchDeleteLoading.value
+  || batchTagLoading.value
+  || batchStatusAction.value != null
+))
 const scrollContainer = ref<HTMLElement | null>(null)
 const cardListRef = ref<HTMLElement | null>(null)
 const hasMore = ref(true)
 const pageSize = 20
 let currentPage = 1
+// 请求代次：搜索词/标签/kb 变化触发重置加载后，仍在途的旧分页响应落地时必须丢弃，
+// 否则会污染新过滤结果并错误推进 currentPage（与 getKnowled/loadRuns 等模块同款防护）。
+let loadRequestSeq = 0
 const entrySearchKeyword = ref('')
 let entrySearchDebounce: number | null = null
 
 const tagList = ref<any[]>([])
 const tagLoading = ref(false)
 const selectedTagIds = ref<string[]>([])
-const tagFilterPanelVisible = ref(false)
-const tagFilterTriggerHover = ref(false)
 const tagFilterCleared = ref(false)
 const tagManageDrawerVisible = ref(false)
 const overallFAQTotal = ref(0)
@@ -1046,22 +1130,6 @@ const tagHasMore = ref(false)
 const tagLoadingMore = ref(false)
 const tagTotal = ref(0)
 let tagSearchDebounce: number | null = null
-
-const showTagFilterClear = computed(
-  () => selectedTagIds.value.length > 0 && tagFilterTriggerHover.value,
-)
-
-const isTagFilterPlaceholder = computed(
-  () => selectedTagIds.value.length === 0 && tagFilterCleared.value,
-)
-
-const tagMap = computed<Record<string, any>>(() => {
-  const map: Record<string, any> = {}
-  tagList.value.forEach((tag) => {
-    map[tag.id] = tag
-  })
-  return map
-})
 
 // tagMapBySeqId uses seq_id as key for looking up by entry.tag_id
 const tagMapBySeqId = computed<Record<number, any>>(() => {
@@ -1079,48 +1147,6 @@ const tagDropdownOptions = computed(() =>
 const tagSelectOptions = computed(() =>
   regularTags.value.map((tag: any) => ({ label: tag.name, value: tag.seq_id })),
 )
-
-const sidebarCategoryCount = computed(() => tagTotal.value || tagList.value.length)
-const sidebarTags = computed(() => {
-  const list = tagList.value
-  const selectedIds = selectedTagIds.value
-  if (!selectedIds.length) {
-    return list
-  }
-  const missingSelected = selectedIds
-    .filter((id) => !list.some((tag) => tag.id === id))
-    .map((id) => tagMap.value[id])
-    .filter(Boolean)
-  if (!missingSelected.length) {
-    return list
-  }
-  return [...missingSelected, ...list]
-})
-
-const activeTagFilterLabel = computed(() => {
-  if (selectedTagIds.value.length === 0) {
-    return tagFilterCleared.value
-      ? t('knowledgeBase.tagFilterPlaceholder')
-      : t('knowledgeBase.allTags')
-  }
-  if (selectedTagIds.value.length === 1) {
-    const id = selectedTagIds.value[0]
-    return tagMap.value[id]?.name || t('knowledgeBase.allTags')
-  }
-  return t('knowledgeBase.tagFilterMulti', { count: selectedTagIds.value.length })
-})
-
-const activeTagFilterTitle = computed(() => {
-  if (selectedTagIds.value.length === 0) {
-    return t('knowledgeBase.tagFilterTitle')
-  }
-  const names = selectedTagIds.value
-    .map((id) => tagMap.value[id]?.name)
-    .filter(Boolean)
-  return names.length > 0 ? names.join('、') : t('knowledgeBase.tagFilterTitle')
-})
-
-const isTagFilterActive = (tagId: string) => selectedTagIds.value.includes(tagId)
 
 const kbInfo = ref<any>(null)
 const knowledgeList = ref<Array<{ id: string; name: string; type?: string }>>([])
@@ -1143,8 +1169,8 @@ const loadKnowledgeInfo = async (kbId: string) => {
 
 const loadKnowledgeList = async () => {
   try {
-    const res: any = await listKnowledgeBases()
-    const myKbs: typeof knowledgeList.value = (res?.data || []).map((item: any) => ({
+    await chatResources.ensureKnowledgeBases()
+    const myKbs: typeof knowledgeList.value = chatResources.rawKnowledgeBases.map((item: any) => ({
       id: String(item.id),
       name: item.name,
       type: item.type,
@@ -1186,6 +1212,25 @@ const savingEntry = ref(false)
 const answerInput = ref('')
 const similarInput = ref('')
 const negativeInput = ref('')
+
+const faqAnswerSelection = computed(() => ({
+  field: t('knowledgeEditor.faq.answers'),
+  text: JSON.stringify({
+    standard_question: editorForm.standard_question,
+    draft_answer: answerInput.value,
+    existing_answers: editorForm.answers,
+  }, null, 2),
+}))
+
+const faqAssistantSelection = computed(() => ({
+  field: t('knowledgeEditor.faq.similarQuestions'),
+  text: JSON.stringify({
+    standard_question: editorForm.standard_question,
+    existing_similar_questions: [...editorForm.similar_questions, similarInput.value].filter(Boolean),
+    negative_questions: [...editorForm.negative_questions, negativeInput.value].filter(Boolean),
+    answers: [...editorForm.answers, answerInput.value].filter(Boolean),
+  }, null, 2),
+}))
 
 const importVisible = ref(false)
 const fileInputRef = ref<HTMLInputElement | null>(null)
@@ -1245,20 +1290,30 @@ const isImportInProgress = computed(() => {
   return !!importState.taskId && (status === 'running' || status === 'pending')
 })
 
+const importResultBadge = computed(() => {
+  const result = importResult.value
+  if (!result) return null
+
+  if (result.total_entries > 0 && result.failed_count === result.total_entries) {
+    return { icon: 'close-circle-filled', color: 'var(--td-error-color)' }
+  }
+  if (result.failed_count > 0 || result.partial_failed_count > 0) {
+    return { icon: 'error-circle-filled', color: 'var(--td-warning-color)' }
+  }
+  return { icon: 'check-circle-filled', color: 'var(--td-success-color)' }
+})
+
 const importResultSummary = computed(() => {
   const result = importResult.value
   if (!result) return ''
-  if (result.message?.trim()) {
-    return result.message.trim()
-  }
-  const parts: string[] = []
+  const parts: string[] = [t('faqManager.import.importDone')]
   parts.push(`${t('faqManager.import.totalData')} ${result.total_entries}`)
   if (result.merged_count > 0) {
     if (result.added_count > 0) {
       parts.push(`${t('faqManager.import.added')} ${result.added_count}`)
     }
     parts.push(`${t('faqManager.import.merged')} ${result.merged_count}`)
-  } else if (result.success_count > 0) {
+  } else {
     parts.push(`${t('faqManager.import.success')} ${result.success_count}`)
   }
   if (result.partial_failed_count > 0) {
@@ -1308,7 +1363,6 @@ const searchForm = reactive({
   matchCount: 10,
 })
 
-
 const getTagName = (tagId?: number) => {
   if (!tagId) return t('knowledgeBase.untagged')
   return tagMapBySeqId.value[tagId]?.name || t('knowledgeBase.untagged')
@@ -1320,26 +1374,7 @@ const handleTagFilterChange = (tagIds: string[]) => {
   tagIds.forEach((id) => uiStore.toggleSelectedTagId(id))
 }
 
-const handleTagRowClick = (tagId: string) => {
-  const next = new Set(selectedTagIds.value)
-  if (next.has(tagId)) {
-    next.delete(tagId)
-  } else {
-    next.add(tagId)
-  }
-  if (next.size > 0) {
-    tagFilterCleared.value = false
-  }
-  handleTagFilterChange([...next])
-}
-
-const clearTagFilter = () => {
-  tagFilterCleared.value = true
-  handleTagFilterChange([])
-}
-
 const openTagManageDrawer = () => {
-  tagFilterPanelVisible.value = false
   tagManageDrawerVisible.value = true
 }
 
@@ -1455,43 +1490,6 @@ const handleKnowledgeDropdownSelect = (data: { value: string }) => {
   router.push(`/platform/knowledge-bases/${data.value}`)
 }
 
-const handleFaqMenuAction = (event: Event) => {
-  const detail = (event as CustomEvent<{ action: string; kbId: string }>).detail
-  if (!detail || detail.kbId !== props.kbId) return
-
-  if (detail.action === 'create') {
-    if (canEdit.value) openEditor()
-  } else if (detail.action === 'import') {
-    if (canEdit.value) openImportDialog()
-  } else if (detail.action === 'search') {
-    searchDrawerVisible.value = true
-  } else if (detail.action === 'export') {
-    // Export is usually allowed for viewers as well
-    handleExportCSV()
-  } else if (detail.action === 'batch') {
-    // 批量操作通过左侧菜单的下拉菜单处理
-    if (selectedRowKeys.value.length === 0) {
-      MessagePlugin.warning(t('knowledgeEditor.faq.selectEntriesFirst'))
-    }
-  } else if (detail.action === 'batchTag') {
-    if (canEdit.value && selectedRowKeys.value.length > 0) {
-      openBatchTagDialog()
-    }
-  } else if (detail.action === 'batchEnable') {
-    if (canEdit.value && selectedRowKeys.value.length > 0) {
-      handleBatchStatusChange(true)
-    }
-  } else if (detail.action === 'batchDisable') {
-    if (canEdit.value && selectedRowKeys.value.length > 0) {
-      handleBatchStatusChange(false)
-    }
-  } else if (detail.action === 'batchDelete') {
-    if (canManage.value && selectedRowKeys.value.length > 0) {
-      handleBatchDelete()
-    }
-  }
-}
-
 const handleEntryStatusChange = async (entry: FAQEntry, value: boolean) => {
   if (!props.kbId) {
     return
@@ -1521,32 +1519,6 @@ const handleEntryStatusChange = async (entry: FAQEntry, value: boolean) => {
   }
 }
 
-const handleEntryRecommendedChange = async (entry: FAQEntry, value: boolean) => {
-  if (entryRecommendedLoading[entry.id]) {
-    return
-  }
-  const entryIndex = entries.value.findIndex(e => e.id === entry.id)
-  if (entryIndex === -1) {
-    return
-  }
-  const actualEntry = entries.value[entryIndex]
-  const previous = actualEntry.is_recommended
-  if (previous === value) {
-    return
-  }
-  actualEntry.is_recommended = value
-  entryRecommendedLoading[entry.id] = true
-  try {
-    await updateFAQEntryFieldsBatch(props.kbId, { by_id: { [entry.id]: { is_recommended: value } } })
-    MessagePlugin.success(t(value ? 'knowledgeEditor.faq.recommendedEnableSuccess' : 'knowledgeEditor.faq.recommendedDisableSuccess'))
-  } catch (error: any) {
-    actualEntry.is_recommended = previous
-    MessagePlugin.error(error?.message || t('knowledgeEditor.faq.recommendedUpdateFailed'))
-  } finally {
-    entryRecommendedLoading[entry.id] = false
-  }
-}
-
 const editorRules: FormRules<FAQEntryPayload> = {
   standard_question: [
     { required: true, message: t('knowledgeEditor.messages.nameRequired') },
@@ -1561,10 +1533,13 @@ const editorRules: FormRules<FAQEntryPayload> = {
 
 const loadEntries = async (append = false) => {
   if (!props.kbId) return
+  const seq = ++loadRequestSeq
   if (append) {
     loadingMore.value = true
   } else {
     loading.value = true
+    // 重置时一并复位加载更多标志，避免在途的旧 append 被丢弃后 loadingMore 卡死
+    loadingMore.value = false
     currentPage = 1
     entries.value = []
     selectedRowKeys.value = []
@@ -1573,6 +1548,7 @@ const loadEntries = async (append = false) => {
     })
   }
 
+  let succeeded = false
   try {
     // If overallFAQTotal is not initialized, fetch it first (without tag_id filter)
     if (overallFAQTotal.value === 0 && !append) {
@@ -1580,6 +1556,7 @@ const loadEntries = async (append = false) => {
         page: 1,
         page_size: 1,
       })
+      if (seq !== loadRequestSeq) return
       const totalData = (totalRes.data || {}) as { total: number }
       overallFAQTotal.value = totalData.total || 0
     }
@@ -1590,6 +1567,8 @@ const loadEntries = async (append = false) => {
       tag_ids: selectedTagIds.value.length > 0 ? selectedTagIds.value.join(',') : undefined,
       keyword: entrySearchKeyword.value ? entrySearchKeyword.value.trim() : undefined,
     })
+    // 过期响应直接丢弃：过滤条件可能已变，旧数据既不是当前页也不是当前过滤集
+    if (seq !== loadRequestSeq) return
     const pageData = (res.data || {}) as {
       data: FAQEntry[]
       total: number
@@ -1615,17 +1594,24 @@ const loadEntries = async (append = false) => {
     // 等待 DOM 更新后重新布局
     await nextTick()
     arrangeCards()
+    succeeded = true
   } catch (error: any) {
-    MessagePlugin.error(error?.message || t('common.operationFailed'))
+    if (seq === loadRequestSeq) {
+      MessagePlugin.error(error?.message || t('common.operationFailed'))
+    }
   } finally {
+    // 过期请求的 finally 不得触碰标志位、也不得触发自动填充，全部交给最新请求
+    if (seq !== loadRequestSeq) return
     loading.value = false
     loadingMore.value = false
 
-    // 检查是否需要继续加载以填满可视区域
-    // 延迟执行以确保 arrangeCards 的 requestAnimationFrame 完成
-    setTimeout(() => {
-      checkAndLoadMore()
-    }, 350)
+    // If loading fails, don't request the same page again automatically.
+    if (succeeded) {
+      // Give the cards time to lay out before checking whether another page is needed.
+      setTimeout(() => {
+        checkAndLoadMore()
+      }, 350)
+    }
   }
 }
 
@@ -1660,7 +1646,9 @@ const checkAndLoadMore = () => {
 }
 
 const handleCardSelect = (entryId: number, checked: boolean) => {
+  if (!canSelectEntries.value || batchActionLoading.value) return
   if (checked) {
+    batchMode.value = true
     if (!selectedRowKeys.value.includes(entryId)) {
       selectedRowKeys.value.push(entryId)
     }
@@ -1671,6 +1659,30 @@ const handleCardSelect = (entryId: number, checked: boolean) => {
     }
   }
 }
+
+const selectLoadedEntries = () => {
+  if (!canSelectEntries.value || batchActionLoading.value) return
+  selectedRowKeys.value = [...new Set(entries.value.map(entry => entry.id))]
+}
+
+const toggleBatchMode = () => {
+  if (!canSelectEntries.value || batchActionLoading.value) return
+  batchMode.value = !batchMode.value
+  if (!batchMode.value) selectedRowKeys.value = []
+}
+
+const exitBatchMode = () => {
+  if (batchActionLoading.value) return
+  batchMode.value = false
+  selectedRowKeys.value = []
+}
+
+watch(canSelectEntries, (canSelect) => {
+  if (!canSelect) {
+    batchMode.value = false
+    selectedRowKeys.value = []
+  }
+})
 
 const resetEditorForm = () => {
   editorForm.standard_question = ''
@@ -1785,14 +1797,18 @@ const handleSubmitEntry = async () => {
 }
 
 const handleBatchDelete = async () => {
-  if (!selectedRowKeys.value.length) return
+  if (!canManage.value || !selectedRowKeys.value.length || !props.kbId || batchActionLoading.value) return
+  const selectedIds = [...selectedRowKeys.value]
+  batchDeleteLoading.value = true
   try {
-    await deleteFAQEntries(props.kbId, selectedRowKeys.value)
-    MessagePlugin.success(t('knowledgeEditor.faqImport.deleteSuccess'))
+    await deleteFAQEntries(props.kbId, selectedIds)
+    MessagePlugin.success(t('knowledgeEditor.faq.batchDeleteSuccess', { count: selectedIds.length }))
     selectedRowKeys.value = []
     await loadEntries()
   } catch (error: any) {
     MessagePlugin.error(error?.message || t('common.operationFailed'))
+  } finally {
+    batchDeleteLoading.value = false
   }
 }
 
@@ -1801,16 +1817,18 @@ const batchTagDialogVisible = ref(false)
 const batchTagValue = ref<string>('')
 
 const openBatchTagDialog = () => {
-  if (!selectedRowKeys.value.length) return
+  if (!canEdit.value || !selectedRowKeys.value.length || batchActionLoading.value) return
   batchTagValue.value = ''
   batchTagDialogVisible.value = true
 }
 
 const handleBatchTag = async () => {
-  if (!selectedRowKeys.value.length || !props.kbId) return
+  if (!canEdit.value || !selectedRowKeys.value.length || !props.kbId || batchActionLoading.value) return
+  const selectedIds = [...selectedRowKeys.value]
+  batchTagLoading.value = true
   try {
     const updates: Record<number, number | null> = {}
-    selectedRowKeys.value.forEach(id => {
+    selectedIds.forEach(id => {
       updates[id] = batchTagValue.value ? Number(batchTagValue.value) : null
     })
     await updateFAQEntryTagBatch(props.kbId, { updates })
@@ -1821,14 +1839,18 @@ const handleBatchTag = async () => {
     await loadTags(true)
   } catch (error: any) {
     MessagePlugin.error(error?.message || t('common.operationFailed'))
+  } finally {
+    batchTagLoading.value = false
   }
 }
 
 const handleBatchStatusChange = async (isEnabled: boolean) => {
-  if (!selectedRowKeys.value.length || !props.kbId) return
+  if (!canEdit.value || !selectedRowKeys.value.length || !props.kbId || batchActionLoading.value) return
+  const selectedIds = [...selectedRowKeys.value]
+  batchStatusAction.value = isEnabled ? 'enable' : 'disable'
   try {
     const by_id: Record<number, { is_enabled: boolean }> = {}
-    selectedRowKeys.value.forEach(id => {
+    selectedIds.forEach(id => {
       by_id[id] = { is_enabled: isEnabled }
     })
     await updateFAQEntryFieldsBatch(props.kbId, { by_id })
@@ -1837,22 +1859,8 @@ const handleBatchStatusChange = async (isEnabled: boolean) => {
     await loadEntries()
   } catch (error: any) {
     MessagePlugin.error(error?.message || t('common.operationFailed'))
-  }
-}
-
-const handleBatchRecommendedChange = async (isRecommended: boolean) => {
-  if (!selectedRowKeys.value.length || !props.kbId) return
-  try {
-    const by_id: Record<number, { is_recommended: boolean }> = {}
-    selectedRowKeys.value.forEach(id => {
-      by_id[id] = { is_recommended: isRecommended }
-    })
-    await updateFAQEntryFieldsBatch(props.kbId, { by_id })
-    MessagePlugin.success(t(isRecommended ? 'knowledgeEditor.faq.recommendedEnableSuccess' : 'knowledgeEditor.faq.recommendedDisableSuccess'))
-    selectedRowKeys.value = []
-    await loadEntries()
-  } catch (error: any) {
-    MessagePlugin.error(error?.message || t('common.operationFailed'))
+  } finally {
+    batchStatusAction.value = null
   }
 }
 
@@ -1861,15 +1869,20 @@ const handleMenuEdit = (entry: FAQEntry) => {
   openEditor(entry)
 }
 
-const handleMenuDelete = async (entry: FAQEntry) => {
+const handleMenuDelete = (entry: FAQEntry) => {
   entry.showMore = false
-  try {
-    await deleteFAQEntries(props.kbId, [entry.id])
-    MessagePlugin.success(t('knowledgeEditor.faqImport.deleteSuccess'))
-    await loadEntries()
-  } catch (error: any) {
-    MessagePlugin.error(error?.message || t('common.operationFailed'))
-  }
+  confirmDelete({
+    body: t('knowledgeEditor.faq.confirmDelete'),
+    onConfirm: async () => {
+      try {
+        await deleteFAQEntries(props.kbId, [entry.id])
+        MessagePlugin.success(t('knowledgeEditor.faqImport.deleteSuccess'))
+        await loadEntries()
+      } catch (error: any) {
+        MessagePlugin.error(error?.message || t('common.operationFailed'))
+      }
+    },
+  })
 }
 
 const openImportDialog = () => {
@@ -1962,6 +1975,8 @@ const parseCSVFile = async (file: File): Promise<FAQEntryPayload[]> => {
             })
 
             const isDisabled = parseBooleanField(record['是否停用'], false)
+            const answerAll = parseBooleanField(record['是否全部回复'], false)
+            const notRecommended = parseBooleanField(record['是否禁止被推荐'], false)
             payloads.push(
               normalizePayload({
                 standard_question: record['问题'] || record['standard_question'] || record['question'] || '',
@@ -1971,6 +1986,8 @@ const parseCSVFile = async (file: File): Promise<FAQEntryPayload[]> => {
                 tag_id: record['tag_id'] ? Number(record['tag_id']) : undefined,
                 tag_name: record['标签'] || record['分类'] || record['tag_name'] || '',
                 is_enabled: isDisabled !== undefined ? !isDisabled : undefined, // 是否停用：FALSE表示启用，TRUE表示停用，所以取反
+                answer_strategy: answerAll === undefined ? undefined : answerAll ? 'all' : 'random',
+                is_recommended: notRecommended === undefined ? undefined : !notRecommended,
               }),
             )
           })
@@ -2010,6 +2027,8 @@ const parseExcelFile = async (file: File): Promise<FAQEntryPayload[]> => {
     })
 
     const isDisabled = parseBooleanField(normalizedRow['是否停用'], false)
+    const answerAll = parseBooleanField(normalizedRow['是否全部回复'], false)
+    const notRecommended = parseBooleanField(normalizedRow['是否禁止被推荐'], false)
     return normalizePayload({
       standard_question: normalizedRow['问题'] || normalizedRow['standard_question'] || normalizedRow['question'] || '',
       answers: splitByDelimiter(normalizedRow['机器人回答'] || normalizedRow['answers']),
@@ -2018,6 +2037,8 @@ const parseExcelFile = async (file: File): Promise<FAQEntryPayload[]> => {
       tag_id: normalizedRow['tag_id'] ? Number(normalizedRow['tag_id']) : undefined,
       tag_name: normalizedRow['标签'] || normalizedRow['分类'] || normalizedRow['tag_name'] || '',
       is_enabled: isDisabled !== undefined ? !isDisabled : undefined, // 是否停用：FALSE表示启用，TRUE表示停用，所以取反
+      answer_strategy: answerAll === undefined ? undefined : answerAll ? 'all' : 'random',
+      is_recommended: notRecommended === undefined ? undefined : !notRecommended,
     })
   })
 }
@@ -2061,6 +2082,8 @@ const normalizePayload = (payload: Partial<FAQEntryPayload>): FAQEntryPayload =>
   tag_id: payload.tag_id || undefined,
   tag_name: payload.tag_name || '',
   is_enabled: payload.is_enabled !== undefined ? payload.is_enabled : undefined,
+  answer_strategy: payload.answer_strategy,
+  is_recommended: payload.is_recommended,
 })
 
 const stopPolling = () => {
@@ -2122,7 +2145,28 @@ const startPolling = (taskId: string) => {
             if (importState.taskId) {
               saveLastCompletedTaskId(importState.taskId)
             }
-            MessagePlugin.success(progressData.message || t('knowledgeEditor.faqImport.importSuccess'))
+            const allEntriesFailed = progressData.total > 0 && progressData.failed_count === progressData.total
+            const parts = [
+              t('faqManager.import.importDone'),
+              `${t('faqManager.import.totalData')}: ${progressData.total}`,
+              `${t('faqManager.import.success')}: ${progressData.success_count}`,
+              `${t('faqManager.import.failed')}: ${progressData.failed_count}`,
+            ]
+            if (progressData.merged_count > 0) {
+              parts.push(`${t('faqManager.import.added')}: ${progressData.added_count ?? 0}`)
+              parts.push(`${t('faqManager.import.merged')}: ${progressData.merged_count}`)
+            }
+            if (progressData.partial_failed_count > 0) {
+              parts.push(`${t('faqManager.import.partialFailed')}: ${progressData.partial_failed_count}`)
+            }
+            const summary = parts.join(' / ');
+            if (allEntriesFailed) {
+              MessagePlugin.error(summary)
+            } else if (progressData.failed_count > 0 || progressData.partial_failed_count > 0) {
+              MessagePlugin.warning(summary);
+            } else {
+              MessagePlugin.success(summary);
+            }
             // 清除筛选条件，确保用户能看到所有新导入的数据
             selectedTagIds.value = []
             tagFilterCleared.value = false
@@ -2424,24 +2468,6 @@ const handleImport = async () => {
   }
 }
 
-// 监听选中数量变化，通知左侧菜单
-watch(selectedRowKeys, (newKeys, oldKeys) => {
-  const count = newKeys.length
-  // 获取选中条目的状态信息
-  const selectedEntries = entries.value.filter(entry => newKeys.includes(entry.id))
-  const enabledCount = selectedEntries.filter(entry => entry.is_enabled !== false).length
-  const disabledCount = count - enabledCount
-
-  const event = new CustomEvent('faqSelectionChanged', {
-    detail: {
-      count,
-      enabledCount,
-      disabledCount
-    }
-  })
-  window.dispatchEvent(event)
-}, { immediate: true, deep: true })
-
 // 组件卸载时清理轮询
 onUnmounted(() => {
   stopPolling()
@@ -2596,6 +2622,8 @@ watch(
     currentPage = 1
     hasMore.value = true
     selectedTagIds.value = []
+    batchMode.value = false
+    selectedRowKeys.value = []
     tagFilterCleared.value = false
     uiStore.clearSelectedTagIds()
     overallFAQTotal.value = 0
@@ -2687,17 +2715,6 @@ const handleSearch = async () => {
   }
 }
 
-const getMatchTypeLabel = (matchType?: string) => {
-  if (!matchType) return ''
-  if (matchType === 'embedding') {
-    return t('knowledgeEditor.faq.matchTypeEmbedding')
-  }
-  if (matchType === 'keywords') {
-    return t('knowledgeEditor.faq.matchTypeKeywords')
-  }
-  return matchType
-}
-
 const toggleResult = (result: FAQEntry) => {
   result.expanded = !result.expanded
 }
@@ -2716,7 +2733,9 @@ const debounceArrangeCards = (delay = 100) => {
 
 // 瀑布流布局函数 - 优化版本，避免闪烁
 const arrangeCards = () => {
-  if (!cardListRef.value) return
+  if (viewMode.value !== 'grid' || !cardListRef.value) return
+
+  const container = cardListRef.value
 
   const cards = cardListRef.value.querySelectorAll('.faq-card') as NodeListOf<HTMLElement>
   if (cards.length === 0) return
@@ -2742,6 +2761,7 @@ const arrangeCards = () => {
 
   // 使用 requestAnimationFrame 优化性能
   requestAnimationFrame(() => {
+    if (viewMode.value !== 'grid' || cardListRef.value !== container) return
     // 先设置宽度，保持当前位置不变
     cards.forEach((card) => {
       // 确保卡片是绝对定位
@@ -2754,6 +2774,7 @@ const arrangeCards = () => {
 
     // 等待浏览器重新计算布局
     requestAnimationFrame(() => {
+      if (viewMode.value !== 'grid' || cardListRef.value !== container) return
       // 计算所有卡片的高度（不改变位置）
       const cardHeights: number[] = []
       cards.forEach((card) => {
@@ -2793,10 +2814,8 @@ const arrangeCards = () => {
 
       // 设置容器高度
       const maxHeight = Math.max(...columnHeights)
-      if (cardListRef.value) {
-        cardListRef.value.style.height = `${maxHeight}px`
-        cardListRef.value.style.position = 'relative'
-      }
+      container.style.height = `${maxHeight}px`
+      container.style.position = 'relative'
 
       // 动画完成后移除过渡和 will-change，避免影响后续交互
       setTimeout(() => {
@@ -2825,36 +2844,26 @@ const handleResize = () => {
   }, 150)
 }
 
+useAssistantDataChange((changes) => {
+  if (!changes.some(change => change.ids.knowledgeBaseIds.includes(props.kbId))) return
+  void loadEntries()
+  void loadTags(true)
+}, { areas: ['faq'] })
+
 onMounted(async () => {
   // Ensure shared knowledge bases are loaded before loading the knowledge list
   orgStore.fetchSharedKnowledgeBases()
   loadKnowledgeList()
   window.addEventListener('resize', handleResize)
-  window.addEventListener('faqMenuAction', handleFaqMenuAction as EventListener)
   // 如果已有kbId，恢复导入任务状态
   if (props.kbId) {
     await restoreImportTask()
     await loadImportResult() // 加载导入结果
   }
-  // 主动触发一次选中数量事件，确保左侧菜单能接收到初始状态
-  nextTick(() => {
-    const count = selectedRowKeys.value.length
-    const selectedEntries = entries.value.filter(entry => selectedRowKeys.value.includes(entry.id))
-    const enabledCount = selectedEntries.filter(entry => entry.is_enabled !== false).length
-    const disabledCount = count - enabledCount
-    window.dispatchEvent(new CustomEvent('faqSelectionChanged', {
-      detail: {
-        count,
-        enabledCount,
-        disabledCount
-      }
-    }))
-  })
 })
 
 onUnmounted(() => {
   window.removeEventListener('resize', handleResize)
-  window.removeEventListener('faqMenuAction', handleFaqMenuAction as EventListener)
   if (arrangeCardsTimer) {
     clearTimeout(arrangeCardsTimer)
   }
@@ -2863,7 +2872,24 @@ onUnmounted(() => {
   }
 })
 
-// 监听 entries 变化，重新布局
+// 切换视图时保留选择，重建布局并补齐可视区域。
+watch(batchMode, () => nextTick(arrangeCards))
+
+watch(viewMode, async (mode) => {
+  try {
+    localStorage.setItem(FAQ_VIEW_MODE_KEY, mode)
+  } catch {
+    // 浏览器禁止存储时，仍可正常切换视图。
+  }
+  entries.value.forEach(entry => { entry.showMore = false })
+  await nextTick()
+  scrollContainer.value?.scrollTo({ top: 0 })
+  arrangeCards()
+  // 等待瀑布流布局完成后检查是否需要补齐当前视区。
+  setTimeout(checkAndLoadMore, 350)
+})
+
+// 监听条目数量变化，重新布局。
 watch(() => entries.value.length, () => {
   nextTick(() => {
     arrangeCards()
@@ -2892,127 +2918,16 @@ watch(() => entries.value.map(e => ({
 }, { deep: true })
 </script>
 
-<style lang="less">
-/* 下拉菜单样式已统一至 @/assets/dropdown-menu.less */
-.tag-filter-popup {
-  z-index: 5500 !important;
-}
-
-.tag-filter-popup .t-popup__content {
-  padding: 0 !important;
-  border-radius: 8px !important;
-  background: var(--td-bg-color-container) !important;
-  border: 0.5px solid var(--td-component-stroke) !important;
-  box-shadow:
-    0 0 0 0.5px rgba(0, 0, 0, 0.03),
-    0 2px 4px rgba(0, 0, 0, 0.04),
-    0 8px 24px rgba(0, 0, 0, 0.1) !important;
-}
-
-.tag-filter-panel {
-  width: 320px;
-  max-width: min(320px, calc(100vw - 32px));
-  max-height: min(70vh, 480px);
-  display: flex;
-  flex-direction: column;
-  padding: 12px 14px;
-  box-sizing: border-box;
-  font-size: 12px;
-  color: var(--td-text-color-primary);
-}
-
-.tag-filter-panel__header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 10px;
-}
-
-.tag-filter-panel__title {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  font-size: 14px;
-  font-weight: 600;
-}
-
-.tag-filter-panel__count {
-  font-size: 12px;
-  color: var(--td-text-color-placeholder);
-  font-weight: 400;
-}
-
-.tag-filter-panel .tag-search-bar {
-  margin-bottom: 10px;
-}
-
-.tag-filter-panel__body {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-}
-
-.tag-filter-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.tag-filter-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 24px;
-  padding: 0 8px;
-  border: 1px solid var(--td-component-stroke);
-  border-radius: 4px;
-  background: transparent;
-  color: var(--td-text-color-secondary);
-  font-size: 11px;
-  cursor: pointer;
-}
-
-.tag-filter-chip.active {
-  border-color: color-mix(in srgb, var(--td-brand-color) 35%, var(--td-component-stroke));
-  color: var(--td-brand-color);
-  background-color: color-mix(in srgb, var(--td-brand-color) 6%, transparent);
-}
-
-.tag-filter-chip__label {
-  max-width: 120px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.tag-filter-chip__count {
-  font-size: 10px;
-  color: var(--td-text-color-placeholder);
-}
-
-.tag-filter-panel__footer {
-  margin-top: 10px;
-  padding-top: 10px;
-  border-top: 1px solid var(--td-component-stroke);
-}
-
-.tag-empty-state {
-  text-align: center;
-  padding: 10px 6px;
-  color: var(--td-text-color-placeholder);
-  font-size: 11px;
-}
-
-.tag-load-more {
-  display: flex;
-  justify-content: center;
-  padding-top: 2px;
-}
-</style>
 <style scoped lang="less">
+.faq-answer-draft {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+
+  .faq-answer-action { position: absolute; left: 8px; bottom: 8px; }
+  :deep(.t-textarea__inner) { padding-bottom: 44px; }
+}
+
 .faq-manager {
   display: flex;
   flex-direction: column;
@@ -3021,7 +2936,7 @@ watch(() => entries.value.map(e => ({
 
 .fade-enter-active,
 .fade-leave-active {
-  transition: opacity 0.15s ease;
+  transition: opacity var(--app-motion-fast) ease;
 }
 
 .fade-enter-from,
@@ -3047,6 +2962,7 @@ watch(() => entries.value.map(e => ({
 }
 
 .faq-card-area {
+  position: relative;
   flex: 1;
   min-width: 0;
   display: flex;
@@ -3119,83 +3035,11 @@ watch(() => entries.value.map(e => ({
     }
   }
 
-  .doc-filter-field {
-    width: 140px;
-    flex-shrink: 0;
-
-    &__control {
-      width: 100%;
-    }
-  }
-
-  .doc-tag-filter-trigger {
-    display: inline-flex;
-    align-items: center;
-    box-sizing: border-box;
-    width: 100%;
-    height: 32px;
-    padding: 0 8px;
-    border: 1px solid transparent;
-    border-radius: var(--td-radius-default);
-    background: var(--td-bg-color-secondarycontainer);
-    color: var(--td-text-color-primary);
-    font-family: var(--app-font-family);
-    font-size: 14px;
-    line-height: 1;
-    cursor: pointer;
-    transition: background 0.2s ease, border-color 0.2s ease;
-
-    &:hover,
-    &.open {
-      background: var(--td-bg-color-secondarycontainer);
-      border-color: transparent;
-    }
-
-    &.is-placeholder {
-      color: var(--td-text-color-placeholder);
-    }
-
-    &__prefix {
-      flex-shrink: 0;
-      display: inline-flex;
-      align-items: center;
-      margin-right: var(--td-comp-margin-s);
-      color: var(--td-text-color-placeholder);
-    }
-
-    &__label {
-      flex: 1;
-      min-width: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      text-align: left;
-    }
-
-    &__suffix {
-      flex-shrink: 0;
-      display: inline-flex;
-      align-items: center;
-      margin-left: var(--td-comp-margin-s);
-    }
-
-    &__caret {
-      flex-shrink: 0;
-      color: var(--td-text-color-placeholder);
-      transition: transform 0.2s ease, color 0.2s ease;
-
-      &.open {
-        color: var(--td-brand-color);
-        transform: rotate(180deg);
-      }
-    }
-  }
-
   :deep(.t-input) {
-    font-size: 13px;
+    font-size: var(--app-text-md);
     background-color: var(--td-bg-color-secondarycontainer);
     border-color: transparent;
-    border-radius: 6px;
+    border-radius: var(--app-radius-sm);
     box-shadow: none !important;
 
     &:hover,
@@ -3212,45 +3056,290 @@ watch(() => entries.value.map(e => ({
   }
 }
 
-:deep(.tag-menu) {
-  display: flex;
-  flex-direction: column;
-}
-
-:deep(.tag-menu-item) {
-  display: flex;
+.faq-view-toggle {
+  display: inline-flex;
   align-items: center;
-  padding: 8px 16px;
-  cursor: pointer;
-  transition: all 0.2s ease;
-  color: var(--td-text-color-primary);
-  font-family: var(--app-font-family);
-  font-size: 14px;
-  font-weight: 400;
+  padding: 2px;
+  margin-right: 4px;
+  border-radius: var(--app-radius-sm);
+  background: var(--td-bg-color-secondarycontainer);
 
-  .menu-icon {
-    margin-right: 8px;
-    font-size: 16px;
-  }
-
-  &:hover {
-    background: var(--td-bg-color-secondarycontainer);
-    color: var(--td-text-color-primary);
-  }
-
-  &.danger {
-    color: var(--td-text-color-primary);
+  button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 26px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--app-radius-xs);
+    background: transparent;
+    color: var(--td-text-color-placeholder);
+    cursor: pointer;
 
     &:hover {
-      background: var(--td-error-color-light);
-      color: var(--td-error-color);
+      color: var(--td-brand-color);
+    }
 
-      .menu-icon {
-        color: var(--td-error-color);
-      }
+    &.active {
+      background: var(--td-bg-color-container);
+      color: var(--td-brand-color);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+    }
+
+    &:focus-visible {
+      outline: 2px solid var(--td-brand-color);
+      outline-offset: 2px;
     }
   }
 }
+
+.faq-batch-toggle {
+  gap: 4px;
+  padding: 0 8px;
+
+  &.active {
+    color: var(--td-brand-color);
+    background: var(--td-bg-color-secondarycontainer);
+  }
+}
+
+.faq-card-check {
+  flex-shrink: 0;
+}
+
+.faq-entry-list {
+  overflow: hidden;
+  border: 1px solid var(--td-component-stroke);
+  border-radius: var(--app-radius-lg);
+  background: var(--td-bg-color-container);
+}
+
+.faq-list-row {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px;
+  padding: 18px 20px;
+  border-bottom: 1px solid var(--td-component-stroke);
+  transition: background-color var(--app-motion-fast) ease;
+
+  &:last-child {
+    border-bottom: 0;
+  }
+
+  &.is-selectable {
+    cursor: pointer;
+  }
+
+  &:hover {
+    background: var(--td-bg-color-container-hover);
+  }
+
+  &.selected {
+    background: var(--app-selection-bg);
+
+    &::before {
+      content: '';
+      position: absolute;
+      inset: 12px auto 12px 0;
+      width: 3px;
+      border-radius: var(--app-radius-xs);
+      background: var(--td-brand-color);
+    }
+  }
+}
+
+.faq-list-check {
+  display: flex;
+  flex: 0 0 20px;
+  align-items: center;
+
+  :deep(.t-checkbox__label) {
+    padding: 0;
+  }
+}
+
+.faq-list-main {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.faq-list-question {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--td-text-color-primary);
+  font: inherit;
+  font-size: var(--app-text-lg);
+  font-weight: 600;
+  line-height: 1.5;
+  text-align: left;
+  cursor: pointer;
+
+  span {
+    overflow-wrap: anywhere;
+  }
+
+  :deep(.t-icon) {
+    flex-shrink: 0;
+    color: var(--td-text-color-placeholder);
+  }
+
+  &:hover {
+    color: var(--td-brand-color);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--td-brand-color);
+    outline-offset: 3px;
+  }
+}
+
+.faq-list-tag {
+  width: fit-content;
+  max-width: 100%;
+  margin-top: 8px;
+
+  :deep(.t-popup__reference) {
+    display: block;
+    max-width: 100%;
+  }
+
+  :deep(.t-tag) {
+    max-width: min(240px, 100%);
+    color: var(--td-brand-color);
+    background: var(--td-brand-color-light);
+  }
+
+  :deep(.t-tag > span) {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .faq-list-tag-text {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+.faq-list-meta {
+  flex: 0 1 auto;
+  color: var(--td-text-color-secondary);
+  font-size: var(--app-text-md);
+  line-height: 1.6;
+  text-align: right;
+}
+
+.faq-list-counts {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px 12px;
+}
+
+.faq-list-updated {
+  margin-top: 4px;
+  color: var(--td-text-color-placeholder);
+  font-size: var(--app-text-sm);
+}
+
+.faq-list-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 16px;
+  margin-left: 8px;
+}
+
+.faq-list-more {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--td-text-color-secondary);
+}
+
+.faq-list-details {
+  flex: 1 1 100%;
+  min-width: 0;
+  padding-top: 16px;
+  border-top: 1px solid var(--td-component-stroke);
+  cursor: default;
+
+  .is-selectable & {
+    margin-left: 36px;
+  }
+}
+
+.faq-list-detail-section {
+  & + & {
+    margin-top: 16px;
+  }
+
+  ul {
+    margin: 6px 0 0;
+    padding-left: 20px;
+    color: var(--td-text-color-secondary);
+    font-size: var(--app-text-md);
+    line-height: 1.7;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+}
+
+.faq-list-detail-label {
+  color: var(--td-text-color-primary);
+  font-size: var(--app-text-sm);
+  font-weight: 600;
+}
+
+@media (max-width: 767px) {
+  .faq-list-row {
+    gap: 12px;
+    padding: 16px 12px;
+  }
+
+  .faq-list-main {
+    flex-basis: 0;
+  }
+
+  .faq-list-actions {
+    gap: 8px;
+    margin-left: 0;
+  }
+
+  .faq-list-meta {
+    flex-basis: 100%;
+    order: 1;
+    text-align: left;
+  }
+
+  .faq-list-counts {
+    justify-content: flex-start;
+  }
+
+  .faq-list-details {
+    order: 2;
+  }
+
+  .faq-list-row.is-selectable {
+    .faq-list-meta,
+    .faq-list-details {
+      margin-left: 32px;
+    }
+  }
+}
+
+
+
+
 
 .faq-header {
   display: flex;
@@ -3297,7 +3386,7 @@ watch(() => entries.value.map(e => ({
     align-items: center;
     gap: 6px;
     margin: 0;
-    font-size: 20px;
+    font-size: var(--app-text-3xl);
     font-weight: 600;
     color: var(--td-text-color-primary);
   }
@@ -3313,8 +3402,8 @@ watch(() => entries.value.map(e => ({
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    border-radius: 6px;
-    transition: all 0.12s ease;
+    border-radius: var(--app-radius-sm);
+    transition: all var(--app-motion-instant) ease;
 
     &:hover:not(:disabled) {
       color: var(--td-success-color);
@@ -3330,8 +3419,8 @@ watch(() => entries.value.map(e => ({
       padding-right: 6px;
 
       :deep(.t-icon) {
-        font-size: 14px;
-        transition: transform 0.12s ease;
+        font-size: var(--app-text-base);
+        transition: transform var(--app-motion-instant) ease;
       }
 
       &:hover:not(:disabled) {
@@ -3343,7 +3432,7 @@ watch(() => entries.value.map(e => ({
   }
 
   .breadcrumb-separator {
-    font-size: 14px;
+    font-size: var(--app-text-base);
     color: var(--td-text-color-placeholder);
   }
 
@@ -3356,7 +3445,7 @@ watch(() => entries.value.map(e => ({
     margin: 0;
     color: var(--td-text-color-primary);
     font-family: var(--app-font-family);
-    font-size: 24px;
+    font-size: var(--app-text-4xl);
     font-weight: 600;
     line-height: 32px;
   }
@@ -3365,12 +3454,11 @@ watch(() => entries.value.map(e => ({
     margin: 0;
     color: var(--td-text-color-placeholder);
     font-family: var(--app-font-family);
-    font-size: 14px;
+    font-size: var(--app-text-base);
     font-weight: 400;
     line-height: 20px;
   }
 }
-
 
 // 导入结果入口：默认仅图标，hover / 点击展开浮层
 .faq-import-host {
@@ -3388,7 +3476,7 @@ watch(() => entries.value.map(e => ({
     color: var(--td-success-color);
     cursor: pointer;
     line-height: 1;
-    transition: opacity 0.15s ease;
+    transition: opacity var(--app-motion-fast) ease;
 
     &:hover {
       opacity: 0.75;
@@ -3404,7 +3492,7 @@ watch(() => entries.value.map(e => ({
     visibility: hidden;
     pointer-events: none;
     transform: translateY(-4px);
-    transition: opacity 0.15s ease, transform 0.15s ease, visibility 0.15s ease;
+    transition: opacity var(--app-motion-fast) ease, transform var(--app-motion-fast) ease, visibility var(--app-motion-fast) ease;
   }
 
   &:hover .faq-import-panel,
@@ -3419,7 +3507,7 @@ watch(() => entries.value.map(e => ({
   .faq-import-strip--panel {
     margin-bottom: 0;
     padding: 8px 10px;
-    font-size: 12px;
+    font-size: var(--app-text-sm);
     white-space: nowrap;
     box-shadow: 0 4px 16px rgba(0, 0, 0, 0.1);
 
@@ -3428,7 +3516,6 @@ watch(() => entries.value.map(e => ({
     }
   }
 }
-
 
 // FAQ 导入提示条（紧凑单行）
 .faq-import-strip {
@@ -3439,8 +3526,8 @@ watch(() => entries.value.map(e => ({
   max-width: 100%;
   margin-bottom: 10px;
   padding: 4px 8px 4px 10px;
-  border-radius: 6px;
-  font-size: 12px;
+  border-radius: var(--app-radius-sm);
+  font-size: var(--app-text-sm);
   line-height: 1.4;
   color: var(--td-text-color-secondary);
   background: var(--td-bg-color-secondarycontainer);
@@ -3451,7 +3538,7 @@ watch(() => entries.value.map(e => ({
     color: var(--td-text-color-placeholder);
 
     &.is-spinning {
-      animation: faq-import-spin 1s linear infinite;
+      animation: wk-spin 1s linear infinite;
     }
   }
 
@@ -3477,19 +3564,19 @@ watch(() => entries.value.map(e => ({
     height: 100%;
     border-radius: 2px;
     background: var(--td-brand-color);
-    transition: width 0.3s ease;
+    transition: width var(--app-motion-slow) ease;
   }
 
   &__count {
     flex-shrink: 0;
-    font-size: 12px;
+    font-size: var(--app-text-sm);
     font-variant-numeric: tabular-nums;
     color: var(--td-text-color-placeholder);
   }
 
   &__time {
     flex-shrink: 0;
-    font-size: 12px;
+    font-size: var(--app-text-sm);
     color: var(--td-text-color-placeholder);
     white-space: nowrap;
   }
@@ -3498,7 +3585,7 @@ watch(() => entries.value.map(e => ({
     flex-shrink: 0;
     padding: 0 4px;
     height: auto;
-    font-size: 12px;
+    font-size: var(--app-text-sm);
   }
 
   &__close {
@@ -3511,11 +3598,11 @@ watch(() => entries.value.map(e => ({
     margin: 0;
     padding: 0;
     border: none;
-    border-radius: 4px;
+    border-radius: var(--app-radius-xs);
     background: transparent;
     color: var(--td-text-color-placeholder);
     cursor: pointer;
-    transition: background 0.15s ease, color 0.15s ease;
+    transition: background var(--app-motion-fast) ease, color var(--app-motion-fast) ease;
 
     &:hover {
       background: rgba(0, 0, 0, 0.06);
@@ -3563,17 +3650,6 @@ watch(() => entries.value.map(e => ({
   }
 }
 
-@keyframes faq-import-spin {
-  from {
-    transform: rotate(0deg);
-  }
-
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-
 .tag-filter-bar {
   display: flex;
   align-items: center;
@@ -3582,10 +3658,9 @@ watch(() => entries.value.map(e => ({
 
   .tag-filter-label {
     color: var(--td-text-color-secondary);
-    font-size: 14px;
+    font-size: var(--app-text-base);
   }
 }
-
 
 .kb-settings-button {
   width: 30px;
@@ -3598,7 +3673,7 @@ watch(() => entries.value.map(e => ({
   justify-content: center;
   color: var(--td-text-color-secondary);
   cursor: pointer;
-  transition: all 0.2s ease;
+  transition: all var(--app-motion-base) ease;
   padding: 0;
 
   &:hover:not(:disabled) {
@@ -3612,7 +3687,7 @@ watch(() => entries.value.map(e => ({
   }
 
   :deep(.t-icon) {
-    font-size: 18px;
+    font-size: var(--app-text-2xl);
   }
 }
 
@@ -3622,6 +3697,30 @@ watch(() => entries.value.map(e => ({
   overflow-y: auto;
   overflow-x: hidden;
   padding-right: 4px;
+
+  &.has-batch-bar {
+    padding-bottom: 76px;
+
+    @media (max-width: 760px) {
+      padding-bottom: 164px;
+    }
+  }
+}
+
+.faq-batch-bar-anchor {
+  position: absolute;
+  right: 0;
+  bottom: 12px;
+  left: 0;
+  z-index: 6;
+  display: flex;
+  justify-content: center;
+  padding: 0 16px;
+  pointer-events: none;
+
+  &>* {
+    pointer-events: auto;
+  }
 }
 
 @keyframes contentFadeIn {
@@ -3642,6 +3741,29 @@ watch(() => entries.value.map(e => ({
   gap: 12px;
   width: 100%;
   animation: contentFadeIn 0.32s ease-out;
+
+  &.faq-skeleton-list {
+    grid-template-columns: 1fr;
+
+    .faq-card-skeleton {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 120px;
+      align-items: center;
+      gap: 12px 24px;
+      padding: 20px;
+
+      .faq-card-header {
+        grid-column: 1 / -1;
+        padding: 0;
+        border: 0;
+      }
+
+      .faq-skel-footer {
+        padding: 0;
+        border: 0;
+      }
+    }
+  }
 }
 
 .faq-card-skeleton {
@@ -3673,7 +3795,7 @@ watch(() => entries.value.map(e => ({
 
 .faq-card {
   border: 1px solid var(--td-component-stroke);
-  border-radius: 10px;
+  border-radius: var(--app-radius-lg);
   background: var(--td-bg-color-container);
   padding: 10px;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
@@ -3683,20 +3805,23 @@ watch(() => entries.value.map(e => ({
   min-width: 0;
   max-width: 100%;
   overflow: hidden;
-  cursor: pointer;
-  transition: border-color 0.2s ease, box-shadow 0.2s ease, background-color 0.2s ease;
+  cursor: default;
+  transition: border-color var(--app-motion-base) ease, box-shadow var(--app-motion-base) ease, background-color var(--app-motion-base) ease;
   box-sizing: border-box;
   height: fit-content;
 
-  &:hover {
-    border-color: var(--td-brand-color);
-    box-shadow: 0 2px 8px rgba(7, 192, 95, 0.1);
+  &.is-selectable {
+    cursor: pointer;
+
+    &:hover {
+      border-color: var(--app-selection-border);
+    }
   }
 
   &.selected {
-    border-color: var(--td-brand-color);
-    background: var(--td-success-color-light);
-    box-shadow: 0 2px 8px rgba(7, 192, 95, 0.15);
+    border-color: var(--app-selection-border);
+    background: var(--td-bg-color-container);
+    box-shadow: none;
   }
 }
 
@@ -3737,18 +3862,18 @@ watch(() => entries.value.map(e => ({
   align-items: baseline;
   gap: 5px;
   padding: 3px 8px;
-  border-radius: 999px;
+  border-radius: var(--app-radius-pill);
   background: var(--td-bg-color-container);
   border: 1px solid var(--td-component-stroke);
 
   .meta-label {
-    font-size: 11px;
+    font-size: var(--app-text-xs);
     color: var(--td-text-color-secondary);
     font-weight: 500;
   }
 
   .meta-value {
-    font-size: 12px;
+    font-size: var(--app-text-sm);
     color: var(--td-text-color-primary);
     font-weight: 600;
   }
@@ -3779,15 +3904,15 @@ watch(() => entries.value.map(e => ({
   align-items: center;
   gap: 5px;
   padding: 3px 8px;
-  border-radius: 999px;
+  border-radius: var(--app-radius-pill);
   background: var(--td-bg-color-container);
   border: 1px solid var(--td-component-stroke);
-  font-size: 11px;
+  font-size: var(--app-text-xs);
   color: var(--td-text-color-secondary);
   font-family: var(--app-font-family);
 
   .status-icon {
-    font-size: 13px;
+    font-size: var(--app-text-md);
     color: var(--td-text-color-placeholder);
 
     &.warning {
@@ -3805,18 +3930,18 @@ watch(() => entries.value.map(e => ({
   align-items: center;
   gap: 6px;
   padding: 2px 4px;
-  border-radius: 4px;
+  border-radius: var(--app-radius-xs);
   background: transparent;
   border: none;
   cursor: pointer;
-  transition: all 0.2s ease;
+  transition: all var(--app-motion-base) ease;
 
   &:hover {
     background: var(--td-bg-color-container-hover);
   }
 
   .status-icon {
-    font-size: 16px;
+    font-size: var(--app-text-xl);
     flex-shrink: 0;
 
     &.warning {
@@ -3846,15 +3971,15 @@ watch(() => entries.value.map(e => ({
     cursor: pointer;
     max-width: 120px;
     height: 20px;
-    border-radius: 4px;
+    border-radius: var(--app-radius-xs);
     border-color: var(--td-component-stroke);
     color: var(--td-text-color-disabled);
     padding: 0 6px;
     background: var(--td-bg-color-container-hover);
-    font-size: 11px;
+    font-size: var(--app-text-xs);
     font-weight: 400;
     font-family: var(--app-font-family);
-    transition: all 0.2s ease;
+    transition: all var(--app-motion-base) ease;
 
     &:hover {
       border-color: var(--td-brand-color);
@@ -3874,7 +3999,7 @@ watch(() => entries.value.map(e => ({
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 11px;
+    font-size: var(--app-text-xs);
     font-weight: 400;
     color: var(--td-text-color-disabled);
   }
@@ -3886,7 +4011,7 @@ watch(() => entries.value.map(e => ({
   height: 28px;
   justify-content: center;
   align-items: center;
-  border-radius: 6px;
+  border-radius: var(--app-radius-sm);
   cursor: pointer;
   flex-shrink: 0;
   opacity: 0.6;
@@ -3912,7 +4037,7 @@ watch(() => entries.value.map(e => ({
   flex: 1;
   color: var(--td-text-color-primary);
   font-family: var(--app-font-family);
-  font-size: 15px;
+  font-size: var(--app-text-lg);
   font-weight: 600;
   line-height: 1.5;
   word-break: break-word;
@@ -3944,7 +4069,7 @@ watch(() => entries.value.map(e => ({
   .faq-section-label {
     color: var(--td-text-color-secondary);
     font-family: var(--app-font-family);
-    font-size: 11px;
+    font-size: var(--app-text-xs);
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.5px;
@@ -3966,7 +4091,7 @@ watch(() => entries.value.map(e => ({
       cursor: pointer;
       user-select: none;
       padding: 2px 0;
-      border-radius: 4px;
+      border-radius: var(--app-radius-xs);
 
       &:hover {
         color: var(--td-text-color-primary);
@@ -3979,7 +4104,7 @@ watch(() => entries.value.map(e => ({
     }
 
     .collapse-icon {
-      font-size: 13px;
+      font-size: var(--app-text-md);
       color: var(--td-text-color-placeholder);
       flex-shrink: 0;
       margin-left: auto; // 让箭头靠右对齐
@@ -4029,7 +4154,7 @@ watch(() => entries.value.map(e => ({
 }
 
 .question-tag {
-  font-size: 11px;
+  font-size: var(--app-text-xs);
   padding: 3px 8px;
   max-width: 100%;
   min-width: 0;
@@ -4080,12 +4205,11 @@ watch(() => entries.value.map(e => ({
 
 .empty-tip {
   color: var(--td-text-color-placeholder);
-  font-size: 12px;
+  font-size: var(--app-text-sm);
   font-style: italic;
   padding: 8px 0;
   font-family: var(--app-font-family);
 }
-
 
 .faq-load-more,
 .faq-no-more {
@@ -4094,7 +4218,7 @@ watch(() => entries.value.map(e => ({
   align-items: center;
   padding: 24px 16px;
   color: var(--td-text-color-secondary);
-  font-size: 13px;
+  font-size: var(--app-text-md);
   font-family: var(--app-font-family);
 }
 
@@ -4128,7 +4252,7 @@ watch(() => entries.value.map(e => ({
   .empty-text {
     color: var(--td-text-color-primary);
     font-family: var(--app-font-family);
-    font-size: 18px;
+    font-size: var(--app-text-2xl);
     font-weight: 600;
     line-height: 28px;
   }
@@ -4136,7 +4260,7 @@ watch(() => entries.value.map(e => ({
   .empty-desc {
     color: var(--td-text-color-secondary);
     font-family: var(--app-font-family);
-    font-size: 14px;
+    font-size: var(--app-text-base);
     font-weight: 400;
     line-height: 22px;
   }
@@ -4161,7 +4285,7 @@ watch(() => entries.value.map(e => ({
   max-width: 600px;
   max-height: 90vh;
   background: var(--td-bg-color-container);
-  border-radius: 12px;
+  border-radius: var(--app-radius-xl);
   box-shadow: 0 6px 28px rgba(15, 23, 42, 0.08);
   overflow: hidden;
   display: flex;
@@ -4175,13 +4299,13 @@ watch(() => entries.value.map(e => ({
     height: 32px;
     border: none;
     background: var(--td-bg-color-secondarycontainer);
-    border-radius: 6px;
+    border-radius: var(--app-radius-sm);
     cursor: pointer;
     display: flex;
     align-items: center;
     justify-content: center;
     color: var(--td-text-color-secondary);
-    transition: all 0.2s ease;
+    transition: all var(--app-motion-base) ease;
     z-index: 10;
 
     &:hover {
@@ -4206,7 +4330,7 @@ watch(() => entries.value.map(e => ({
   .import-title {
     margin: 0;
     font-family: var(--app-font-family);
-    font-size: 18px;
+    font-size: var(--app-text-2xl);
     font-weight: 600;
     color: var(--td-text-color-primary);
   }
@@ -4233,7 +4357,7 @@ watch(() => entries.value.map(e => ({
   &::-webkit-scrollbar-thumb {
     background: var(--td-bg-color-component-disabled);
     border-radius: 3px;
-    transition: background 0.2s;
+    transition: background var(--app-motion-base);
 
     &:hover {
       background: var(--td-brand-color);
@@ -4274,14 +4398,14 @@ watch(() => entries.value.map(e => ({
   align-items: center;
   gap: 6px;
   font-family: var(--app-font-family);
-  font-size: 13px;
+  font-size: var(--app-text-md);
   font-weight: 500;
   padding: 6px 14px;
-  border-radius: 6px;
+  border-radius: var(--app-radius-sm);
   border: 1px solid var(--td-component-stroke);
   background: var(--td-bg-color-container);
   color: var(--td-text-color-primary);
-  transition: all 0.2s ease;
+  transition: all var(--app-motion-base) ease;
   cursor: pointer;
   white-space: nowrap;
 
@@ -4296,7 +4420,7 @@ watch(() => entries.value.map(e => ({
   }
 
   :deep(.t-icon) {
-    font-size: 16px;
+    font-size: var(--app-text-xl);
   }
 }
 
@@ -4305,7 +4429,7 @@ watch(() => entries.value.map(e => ({
   display: block;
   margin-bottom: 0;
   font-family: var(--app-font-family);
-  font-size: 14px;
+  font-size: var(--app-text-base);
   font-weight: 500;
   color: var(--td-text-color-primary);
   letter-spacing: -0.2px;
@@ -4340,10 +4464,10 @@ watch(() => entries.value.map(e => ({
   width: 100%;
   min-height: 120px;
   border: 2px dashed var(--td-component-stroke);
-  border-radius: 8px;
+  border-radius: var(--app-radius-md);
   background: var(--td-bg-color-secondarycontainer);
   cursor: pointer;
-  transition: all 0.3s ease;
+  transition: all var(--app-motion-slow) ease;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -4371,7 +4495,7 @@ watch(() => entries.value.map(e => ({
 
 .upload-icon {
   color: var(--td-brand-color);
-  transition: transform 0.2s ease;
+  transition: transform var(--app-motion-base) ease;
 }
 
 .file-upload-area:hover .upload-icon {
@@ -4386,20 +4510,20 @@ watch(() => entries.value.map(e => ({
 
 .upload-primary-text {
   font-family: var(--app-font-family);
-  font-size: 14px;
+  font-size: var(--app-text-base);
   font-weight: 500;
   color: var(--td-text-color-primary);
 }
 
 .upload-secondary-text {
   font-family: var(--app-font-family);
-  font-size: 12px;
+  font-size: var(--app-text-sm);
   color: var(--td-text-color-secondary);
 }
 
 .upload-file-name {
   font-family: var(--app-font-family);
-  font-size: 14px;
+  font-size: var(--app-text-base);
   font-weight: 500;
   color: var(--td-brand-color);
   word-break: break-all;
@@ -4409,7 +4533,7 @@ watch(() => entries.value.map(e => ({
 .import-form-tip {
   margin-top: 8px;
   font-family: var(--app-font-family);
-  font-size: 12px;
+  font-size: var(--app-text-sm);
   color: var(--td-text-color-disabled);
   line-height: 18px;
 }
@@ -4420,7 +4544,7 @@ watch(() => entries.value.map(e => ({
   padding: 16px;
   background: var(--td-bg-color-secondarycontainer);
   border: 1px solid var(--td-component-stroke);
-  border-radius: 8px;
+  border-radius: var(--app-radius-md);
 }
 
 .preview-header {
@@ -4439,7 +4563,7 @@ watch(() => entries.value.map(e => ({
 
 .preview-title {
   font-family: var(--app-font-family);
-  font-size: 14px;
+  font-size: var(--app-text-base);
   font-weight: 500;
   color: var(--td-text-color-primary);
 }
@@ -4458,12 +4582,12 @@ watch(() => entries.value.map(e => ({
   padding: 10px 12px;
   background: var(--td-bg-color-container);
   border: 1px solid var(--td-component-stroke);
-  border-radius: 6px;
-  transition: all 0.2s ease;
+  border-radius: var(--app-radius-sm);
+  transition: all var(--app-motion-base) ease;
 
   &:hover {
     border-color: var(--td-brand-color);
-    box-shadow: 0 2px 4px rgba(7, 192, 95, 0.08);
+    box-shadow: 0 2px 4px color-mix(in srgb, var(--td-brand-color) 8%, transparent);
   }
 }
 
@@ -4476,16 +4600,16 @@ watch(() => entries.value.map(e => ({
   justify-content: center;
   background: linear-gradient(135deg, var(--td-brand-color) 0%, var(--td-brand-color-active) 100%);
   color: var(--td-text-color-anti);
-  border-radius: 4px;
+  border-radius: var(--app-radius-xs);
   font-family: var(--app-font-family);
-  font-size: 12px;
+  font-size: var(--app-text-sm);
   font-weight: 600;
 }
 
 .preview-question {
   flex: 1;
   font-family: var(--app-font-family);
-  font-size: 13px;
+  font-size: var(--app-text-md);
   color: var(--td-text-color-primary);
   line-height: 1.5;
   word-break: break-word;
@@ -4496,7 +4620,7 @@ watch(() => entries.value.map(e => ({
   padding-top: 8px;
   border-top: 1px solid var(--td-component-stroke);
   font-family: var(--app-font-family);
-  font-size: 12px;
+  font-size: var(--app-text-sm);
   color: var(--td-text-color-secondary);
   text-align: center;
 }
@@ -4519,7 +4643,7 @@ watch(() => entries.value.map(e => ({
     padding: 20px 24px;
     border-bottom: 1px solid var(--td-component-stroke);
     font-family: var(--app-font-family);
-    font-size: 18px;
+    font-size: var(--app-text-2xl);
     font-weight: 600;
     color: var(--td-text-color-primary);
   }
@@ -4549,7 +4673,7 @@ watch(() => entries.value.map(e => ({
   &::-webkit-scrollbar-thumb {
     background: var(--td-bg-color-component-disabled);
     border-radius: 3px;
-    transition: background 0.2s;
+    transition: background var(--app-motion-base);
 
     &:hover {
       background: var(--td-brand-color);
@@ -4600,14 +4724,14 @@ watch(() => entries.value.map(e => ({
     min-width: 32px;
     padding: 0;
     font-family: var(--app-font-family);
-    transition: all 0.2s ease;
-    border-radius: 8px;
+    transition: all var(--app-motion-base) ease;
+    border-radius: var(--app-radius-md);
   }
 
   :deep(.add-item-btn) {
     background: var(--td-brand-color) !important;
     border: 1px solid var(--td-brand-color) !important;
-    border-radius: 8px !important;
+    border-radius: var(--app-radius-md) !important;
     color: var(--td-text-color-anti) !important;
     display: flex;
     align-items: center;
@@ -4617,7 +4741,7 @@ watch(() => entries.value.map(e => ({
       background: var(--td-brand-color) !important;
       border-color: var(--td-brand-color-active) !important;
       transform: scale(1.05);
-      box-shadow: 0 2px 8px rgba(7, 192, 95, 0.3);
+      box-shadow: 0 2px 8px color-mix(in srgb, var(--td-brand-color) 30%, transparent);
     }
 
     &:active:not(:disabled) {
@@ -4635,7 +4759,7 @@ watch(() => entries.value.map(e => ({
     }
 
     .t-icon {
-      font-size: 16px;
+      font-size: var(--app-text-xl);
     }
   }
 }
@@ -4648,7 +4772,7 @@ watch(() => entries.value.map(e => ({
 }
 
 .item-count {
-  font-size: 13px;
+  font-size: var(--app-text-md);
   color: var(--td-text-color-secondary);
   font-family: var(--app-font-family);
   font-weight: 500;
@@ -4665,7 +4789,6 @@ watch(() => entries.value.map(e => ({
   margin-top: 8px;
 }
 
-
 .item-row {
   display: flex;
   align-items: center;
@@ -4673,8 +4796,8 @@ watch(() => entries.value.map(e => ({
   padding: 10px 14px;
   background: var(--td-bg-color-container);
   border: 1px solid var(--td-component-stroke);
-  border-radius: 8px;
-  transition: all 0.2s ease;
+  border-radius: var(--app-radius-md);
+  transition: all var(--app-motion-base) ease;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
   position: relative;
 
@@ -4686,7 +4809,7 @@ watch(() => entries.value.map(e => ({
   &:hover {
     background: var(--td-bg-color-secondarycontainer);
     border-color: var(--td-brand-color);
-    box-shadow: 0 2px 8px rgba(7, 192, 95, 0.12);
+    box-shadow: 0 2px 8px color-mix(in srgb, var(--td-brand-color) 12%, transparent);
     transform: translateY(-1px);
   }
 
@@ -4703,7 +4826,7 @@ watch(() => entries.value.map(e => ({
 
   .item-content {
     flex: 1;
-    font-size: 14px;
+    font-size: var(--app-text-base);
     line-height: 1.6;
     color: var(--td-text-color-primary);
     font-family: var(--app-font-family);
@@ -4723,8 +4846,8 @@ watch(() => entries.value.map(e => ({
     display: flex;
     align-items: center;
     justify-content: center;
-    border-radius: 6px;
-    transition: all 0.2s ease;
+    border-radius: var(--app-radius-sm);
+    transition: all var(--app-motion-base) ease;
     background: transparent;
     border: none;
     cursor: pointer;
@@ -4739,7 +4862,7 @@ watch(() => entries.value.map(e => ({
     }
 
     :deep(.t-icon) {
-      font-size: 14px;
+      font-size: var(--app-text-base);
     }
   }
 
@@ -4750,7 +4873,7 @@ watch(() => entries.value.map(e => ({
 
 .form-tip {
   margin-top: 6px;
-  font-size: 12px;
+  font-size: var(--app-text-sm);
   color: var(--td-text-color-disabled);
   font-family: var(--app-font-family);
 }
@@ -4890,8 +5013,20 @@ watch(() => entries.value.map(e => ({
   max-width: 65%;
   padding-right: 24px;
 
+  .setting-label-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 4px;
+
+    label {
+      margin-bottom: 0;
+    }
+  }
+
   label {
-    font-size: 15px;
+    font-size: var(--app-text-lg);
     font-weight: 500;
     color: var(--td-text-color-primary);
     display: block;
@@ -4899,7 +5034,7 @@ watch(() => entries.value.map(e => ({
   }
 
   .required-label {
-    font-size: 15px;
+    font-size: var(--app-text-lg);
     font-weight: 600;
     color: var(--td-text-color-primary);
     display: inline-flex;
@@ -4911,11 +5046,11 @@ watch(() => entries.value.map(e => ({
   .required-mark {
     color: var(--td-error-color);
     font-weight: 600;
-    font-size: 14px;
+    font-size: var(--app-text-base);
   }
 
   .optional-label {
-    font-size: 15px;
+    font-size: var(--app-text-lg);
     font-weight: 600;
     color: var(--td-text-color-primary);
     display: block;
@@ -4923,14 +5058,14 @@ watch(() => entries.value.map(e => ({
   }
 
   .desc {
-    font-size: 13px;
+    font-size: var(--app-text-md);
     color: var(--td-text-color-secondary);
     margin: 0;
     line-height: 1.5;
   }
 
   .optional-desc {
-    font-size: 13px;
+    font-size: var(--app-text-md);
     color: var(--td-text-color-secondary);
   }
 }
@@ -4978,11 +5113,11 @@ watch(() => entries.value.map(e => ({
 // Input 组件样式 - 与登录页面一致
 :deep(.t-input) {
   font-family: var(--app-font-family);
-  font-size: 14px;
+  font-size: var(--app-text-base);
   border: 1px solid var(--td-component-stroke);
-  border-radius: 8px;
+  border-radius: var(--app-radius-md);
   background: var(--td-bg-color-container);
-  transition: all 0.2s ease;
+  transition: all var(--app-motion-base) ease;
 
   &:hover {
     border-color: var(--td-brand-color);
@@ -4990,7 +5125,7 @@ watch(() => entries.value.map(e => ({
 
   &:focus-within {
     border-color: var(--td-brand-color);
-    box-shadow: 0 0 0 3px rgba(7, 192, 95, 0.1);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--td-brand-color) 10%, transparent);
   }
 
   .t-input__inner {
@@ -4998,7 +5133,7 @@ watch(() => entries.value.map(e => ({
     box-shadow: none !important;
     outline: none !important;
     background: transparent;
-    font-size: 14px;
+    font-size: var(--app-text-base);
     font-family: var(--app-font-family);
     padding: 6px 12px;
     color: var(--td-text-color-primary);
@@ -5023,11 +5158,11 @@ watch(() => entries.value.map(e => ({
 // Textarea 组件样式
 :deep(.t-textarea) {
   font-family: var(--app-font-family);
-  font-size: 14px;
+  font-size: var(--app-text-base);
   border: 1px solid var(--td-component-stroke);
-  border-radius: 8px;
+  border-radius: var(--app-radius-md);
   background: var(--td-bg-color-container);
-  transition: all 0.2s ease;
+  transition: all var(--app-motion-base) ease;
 
   &:hover {
     border-color: var(--td-brand-color);
@@ -5035,7 +5170,7 @@ watch(() => entries.value.map(e => ({
 
   &:focus-within {
     border-color: var(--td-brand-color);
-    box-shadow: 0 0 0 3px rgba(7, 192, 95, 0.1);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--td-brand-color) 10%, transparent);
   }
 
   .t-textarea__inner {
@@ -5043,7 +5178,7 @@ watch(() => entries.value.map(e => ({
     box-shadow: none !important;
     outline: none !important;
     background: transparent;
-    font-size: 14px;
+    font-size: var(--app-text-base);
     font-family: var(--app-font-family);
     line-height: 1.6;
     resize: vertical;
@@ -5065,14 +5200,14 @@ watch(() => entries.value.map(e => ({
 // 导入弹窗动画
 .modal-enter-active,
 .modal-leave-active {
-  transition: opacity 0.2s ease;
+  transition: opacity var(--app-motion-base) ease;
 }
 
 .modal-enter-active .faq-import-modal,
 .modal-leave-active .faq-import-modal,
 .modal-enter-active .batch-tag-modal,
 .modal-leave-active .batch-tag-modal {
-  transition: transform 0.2s ease, opacity 0.2s ease;
+  transition: transform var(--app-motion-base) ease, opacity var(--app-motion-base) ease;
 }
 
 .modal-enter-from,
@@ -5114,7 +5249,7 @@ watch(() => entries.value.map(e => ({
     padding: 20px 24px;
     border-bottom: 1px solid var(--td-component-stroke);
     font-family: var(--app-font-family);
-    font-size: 18px;
+    font-size: var(--app-text-2xl);
     font-weight: 600;
     color: var(--td-text-color-primary);
   }
@@ -5193,7 +5328,7 @@ watch(() => entries.value.map(e => ({
     margin-bottom: 8px;
 
     label {
-      font-size: 14px;
+      font-size: var(--app-text-base);
       font-weight: 500;
       color: var(--td-text-color-primary);
       display: block;
@@ -5201,7 +5336,7 @@ watch(() => entries.value.map(e => ({
     }
 
     .desc {
-      font-size: 12px;
+      font-size: var(--app-text-sm);
       color: var(--td-text-color-secondary);
       margin: 0;
       line-height: 1.4;
@@ -5228,25 +5363,25 @@ watch(() => entries.value.map(e => ({
   min-width: 50px;
   text-align: right;
   font-family: var(--app-font-family);
-  font-size: 14px;
+  font-size: var(--app-text-base);
   font-weight: 500;
   color: var(--td-text-color-primary);
   padding: 4px 8px;
   background: var(--td-bg-color-container);
-  border-radius: 6px;
+  border-radius: var(--app-radius-sm);
 }
 
 .search-button {
   height: 36px;
-  border-radius: 8px;
+  border-radius: var(--app-radius-md);
   font-family: var(--app-font-family);
-  font-size: 14px;
+  font-size: var(--app-text-base);
   font-weight: 500;
-  transition: all 0.2s ease;
+  transition: all var(--app-motion-base) ease;
 
   &:hover:not(:disabled) {
     transform: translateY(-1px);
-    box-shadow: 0 4px 12px rgba(7, 192, 95, 0.3);
+    box-shadow: 0 4px 12px color-mix(in srgb, var(--td-brand-color) 30%, transparent);
   }
 
   &:active:not(:disabled) {
@@ -5272,7 +5407,7 @@ watch(() => entries.value.map(e => ({
   margin-right: 0;
   padding-left: 0;
   font-family: var(--app-font-family);
-  font-size: 14px;
+  font-size: var(--app-text-base);
   font-weight: 600;
   color: var(--td-text-color-primary);
   flex-shrink: 0;
@@ -5290,10 +5425,10 @@ watch(() => entries.value.map(e => ({
   padding: 48px 16px;
   color: var(--td-text-color-secondary);
   font-family: var(--app-font-family);
-  font-size: 14px;
+  font-size: var(--app-text-base);
   text-align: center;
   background: var(--td-bg-color-container);
-  border-radius: 8px;
+  border-radius: var(--app-radius-md);
   border: 1px dashed var(--td-component-stroke);
 }
 
@@ -5305,10 +5440,10 @@ watch(() => entries.value.map(e => ({
 
 .result-card {
   border: 1px solid var(--td-component-stroke);
-  border-radius: 8px;
+  border-radius: var(--app-radius-md);
   background: var(--td-bg-color-container);
   padding: 14px;
-  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+  transition: border-color var(--app-motion-base) ease, box-shadow var(--app-motion-base) ease;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
   width: 100%;
   box-sizing: border-box;
@@ -5318,7 +5453,7 @@ watch(() => entries.value.map(e => ({
 
   &:hover {
     border-color: var(--td-brand-color);
-    box-shadow: 0 2px 8px rgba(7, 192, 95, 0.12);
+    box-shadow: 0 2px 8px color-mix(in srgb, var(--td-brand-color) 12%, transparent);
   }
 }
 
@@ -5332,7 +5467,7 @@ watch(() => entries.value.map(e => ({
   user-select: none;
   padding: 4px;
   margin: -4px;
-  border-radius: 6px;
+  border-radius: var(--app-radius-sm);
   position: relative;
 
   &:hover {
@@ -5367,7 +5502,7 @@ watch(() => entries.value.map(e => ({
 
 .result-question {
   font-family: var(--app-font-family);
-  font-size: 14px;
+  font-size: var(--app-text-base);
   font-weight: 600;
   color: var(--td-text-color-primary);
   line-height: 1.6;
@@ -5388,7 +5523,7 @@ watch(() => entries.value.map(e => ({
   align-items: flex-start;
   gap: 4px;
   padding-left: 20px;
-  font-size: 12px;
+  font-size: var(--app-text-sm);
   line-height: 1.5;
 
   .matched-label {
@@ -5401,7 +5536,7 @@ watch(() => entries.value.map(e => ({
     color: var(--td-warning-color-active);
     background: linear-gradient(90deg, rgba(251, 191, 36, 0.15) 0%, rgba(251, 191, 36, 0.05) 100%);
     padding: 1px 6px;
-    border-radius: 4px;
+    border-radius: var(--app-radius-xs);
     word-break: break-word;
   }
 }
@@ -5416,9 +5551,9 @@ watch(() => entries.value.map(e => ({
 
 .expand-icon {
   flex-shrink: 0;
-  font-size: 18px;
+  font-size: var(--app-text-2xl);
   color: var(--td-text-color-secondary);
-  transition: transform 0.2s ease;
+  transition: transform var(--app-motion-base) ease;
   cursor: pointer;
 
   &:hover {
@@ -5428,9 +5563,9 @@ watch(() => entries.value.map(e => ({
 
 .score-tag,
 .match-type-tag {
-  font-size: 12px;
+  font-size: var(--app-text-sm);
   padding: 4px 8px;
-  border-radius: 6px;
+  border-radius: var(--app-radius-sm);
   font-family: var(--app-font-family);
 }
 
@@ -5447,14 +5582,14 @@ watch(() => entries.value.map(e => ({
 
 // Slide down animation - 优化性能
 .slide-down-enter-active {
-  transition: opacity 0.2s cubic-bezier(0.4, 0, 0.2, 1),
+  transition: opacity var(--app-motion-base) cubic-bezier(0.4, 0, 0.2, 1),
     transform 0.2s cubic-bezier(0.4, 0, 0.2, 1);
   overflow: hidden;
   will-change: opacity, transform;
 }
 
 .slide-down-leave-active {
-  transition: opacity 0.2s cubic-bezier(0.4, 0, 0.2, 1),
+  transition: opacity var(--app-motion-base) cubic-bezier(0.4, 0, 0.2, 1),
     transform 0.2s cubic-bezier(0.4, 0, 0.2, 1);
   overflow: hidden;
   will-change: opacity, transform;
@@ -5504,7 +5639,7 @@ watch(() => entries.value.map(e => ({
   width: 100%;
   max-width: 480px;
   background: var(--td-bg-color-container);
-  border-radius: 12px;
+  border-radius: var(--app-radius-xl);
   box-shadow: 0 6px 28px rgba(15, 23, 42, 0.08);
   overflow: hidden;
   display: flex;
@@ -5518,13 +5653,13 @@ watch(() => entries.value.map(e => ({
     height: 32px;
     border: none;
     background: var(--td-bg-color-secondarycontainer);
-    border-radius: 6px;
+    border-radius: var(--app-radius-sm);
     cursor: pointer;
     display: flex;
     align-items: center;
     justify-content: center;
     color: var(--td-text-color-secondary);
-    transition: all 0.2s ease;
+    transition: all var(--app-motion-base) ease;
     z-index: 10;
 
     &:hover {
@@ -5546,7 +5681,7 @@ watch(() => entries.value.map(e => ({
 
   .batch-tag-title {
     margin: 0;
-    font-size: 20px;
+    font-size: var(--app-text-3xl);
     font-weight: 600;
     color: var(--td-text-color-primary);
     line-height: 1.4;
@@ -5566,8 +5701,8 @@ watch(() => entries.value.map(e => ({
   margin-bottom: 20px;
   background: var(--td-brand-color-light);
   border: 1px solid var(--td-brand-color-focus);
-  border-radius: 8px;
-  font-size: 14px;
+  border-radius: var(--app-radius-md);
+  font-size: var(--app-text-base);
   color: var(--td-brand-color);
   line-height: 1.5;
 
@@ -5586,7 +5721,7 @@ watch(() => entries.value.map(e => ({
   }
 
   :deep(.t-form-item__label) {
-    font-size: 14px;
+    font-size: var(--app-text-base);
     font-weight: 500;
     color: var(--td-text-color-primary);
     margin-bottom: 8px;
@@ -5610,12 +5745,12 @@ watch(() => entries.value.map(e => ({
   padding: 8px 12px;
   text-align: center;
   color: var(--td-text-color-secondary);
-  font-size: 14px;
+  font-size: var(--app-text-base);
 }
 
 .section-label {
   font-family: var(--app-font-family);
-  font-size: 12px;
+  font-size: var(--app-text-sm);
   font-weight: 600;
   color: var(--td-text-color-secondary);
   margin-bottom: 4px;

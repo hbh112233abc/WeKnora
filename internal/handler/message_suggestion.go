@@ -7,6 +7,7 @@ import (
 
 	apperrors "github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/logger"
+	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	secutils "github.com/Tencent/WeKnora/internal/utils"
 	"github.com/gin-gonic/gin"
@@ -16,6 +17,9 @@ import (
 type MessageSuggestionHandler struct {
 	service interfaces.MessageSuggestionService
 }
+
+// Keeps types imported so swag can resolve MessageSuggestionSet in comments.
+var _ types.MessageSuggestionSet
 
 func NewMessageSuggestionHandler(service interfaces.MessageSuggestionService) *MessageSuggestionHandler {
 	return &MessageSuggestionHandler{service: service}
@@ -40,8 +44,8 @@ type SuggestionEventRequest struct {
 // @Param        session_id  path  string  true  "会话 ID"
 // @Param        message_id  path  string  true  "助手消息 ID"
 // @Param        request     body  EnsureMessageSuggestionsRequest  false  "生成选项"
-// @Success      200  {object}  map[string]interface{}
-// @Success      202  {object}  map[string]interface{}
+// @Success      200  {object}  handler.DataResponse{data=types.MessageSuggestionSet}
+// @Success      202  {object}  handler.DataResponse{data=types.MessageSuggestionSet}
 // @Security     Bearer
 // @Security     ApiKeyAuth
 // @Router       /sessions/{session_id}/messages/{message_id}/suggestions [post]
@@ -76,7 +80,7 @@ func (h *MessageSuggestionHandler) Ensure(c *gin.Context) {
 // @Produce      json
 // @Param        session_id  path  string  true  "会话 ID"
 // @Param        message_id  path  string  true  "助手消息 ID"
-// @Success      200  {object}  map[string]interface{}
+// @Success      200  {object}  handler.DataResponse{data=types.MessageSuggestionSet}
 // @Security     Bearer
 // @Security     ApiKeyAuth
 // @Router       /sessions/{session_id}/messages/{message_id}/suggestions [get]
@@ -136,6 +140,11 @@ func (h *MessageSuggestionHandler) writeError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		c.Error(apperrors.NewNotFoundError("suggestions not found"))
+	// apperrors.ErrSessionNotFound is a bare errors.New (not wrapping
+	// gorm.ErrRecordNotFound), so it needs its own branch to surface as a 404
+	// instead of falling through to a misleading 500.
+	case errors.Is(err, apperrors.ErrSessionNotFound):
+		c.Error(apperrors.NewNotFoundError("session not found"))
 	case strings.Contains(err.Error(), "completed assistant"):
 		c.Error(apperrors.NewBadRequestError(err.Error()))
 	case strings.Contains(err.Error(), "invalid suggestion event"),

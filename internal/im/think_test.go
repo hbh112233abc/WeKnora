@@ -1,9 +1,40 @@
 package im
 
 import (
+	"context"
 	"strings"
 	"testing"
+
+	"github.com/Tencent/WeKnora/internal/types"
 )
+
+func TestThinkingPlaceholder(t *testing.T) {
+	t.Setenv("WEKNORA_LANGUAGE", "en-US")
+	for _, tt := range []struct {
+		name   string
+		locale string
+		want   string
+	}{
+		{"deployment default", "", "Thinking..."},
+		{"English", "en-US", "Thinking..."},
+		{"Simplified Chinese", "zh-CN", "正在思考..."},
+		{"Traditional Chinese", "zh-TW", "正在思考..."},
+		{"Japanese", "ja-JP", "考え中..."},
+		{"Korean", "ko-KR", "생각 중..."},
+		{"Russian", "ru-RU", "Думаю..."},
+		{"unsupported locale", "unsupported", "正在思考..."},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			if tt.locale != "" {
+				ctx = context.WithValue(ctx, types.LanguageContextKey, tt.locale)
+			}
+			if got := ThinkingPlaceholder(ctx); got != tt.want {
+				t.Errorf("ThinkingPlaceholder() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
 
 func TestStripThinkBlocks(t *testing.T) {
 	tests := []struct {
@@ -19,7 +50,7 @@ func TestStripThinkBlocks(t *testing.T) {
 			want:  "The answer is 42.",
 		},
 		{
-			name: "multiline think with tools",
+			name:  "multiline think with tools",
 			input: "<think>\n让我先搜索知识库\n正在调用 搜索关键词...\n搜索关键词：「文明」\n</think>\n\n文明6是一款策略游戏。",
 			want:  "文明6是一款策略游戏。",
 		},
@@ -33,6 +64,16 @@ func TestStripThinkBlocks(t *testing.T) {
 			name:  "unclosed think block",
 			input: "<think>still streaming",
 			want:  "",
+		},
+		{
+			name:  "literal sign in fenced code block",
+			input: "Example:\n\n```text\n<think>not reasoning</think>\n```\n\nDone.",
+			want:  "Example:\n\n```text\n<think>not reasoning</think>\n```\n\nDone.",
+		},
+		{
+			name:  "literal sign in inline code span",
+			input: "Use `<think>draft</think>` in the prompt.",
+			want:  "Use `<think>draft</think>` in the prompt.",
 		},
 	}
 
@@ -131,7 +172,7 @@ func TestFormatIMAgentIntermediate_answerFirstBeforeTools(t *testing.T) {
 
 func TestFormatIMAgentIntermediate_retractIntoThinkOnTools(t *testing.T) {
 	parts := IMStreamParts{
-		Mode: IMStreamModeAgent,
+		Mode:       IMStreamModeAgent,
 		AgentInner: "好的，让我先搜索知识库。\n",
 		AgentToolSteps: []IMToolStep{
 			{ToolName: "grep_chunks", Pending: true},
@@ -155,7 +196,7 @@ func TestFormatIMAgentIntermediate_retractIntoThinkOnTools(t *testing.T) {
 
 func TestFormatIMAgentIntermediate_newAnswerAfterTools(t *testing.T) {
 	parts := IMStreamParts{
-		Mode: IMStreamModeAgent,
+		Mode:       IMStreamModeAgent,
 		AgentInner: "好的，让我搜索\n",
 		AgentToolSteps: []IMToolStep{
 			{ToolName: "knowledge_search", Success: true, Arguments: map[string]any{"query": "文明6"}},
@@ -238,7 +279,7 @@ func TestFormatIMQuickQA_collapsesToAnswerWhenStreaming(t *testing.T) {
 
 func TestFormatIMFinalFromParts_agentAnswerOnly(t *testing.T) {
 	parts := IMStreamParts{
-		Mode: IMStreamModeAgent,
+		Mode:       IMStreamModeAgent,
 		AgentInner: "好的，让我搜索\n",
 		AgentToolSteps: []IMToolStep{
 			{ToolName: "grep_chunks", Pending: true},
@@ -258,11 +299,11 @@ func TestFormatIMFinalFromParts_agentAnswerOnly(t *testing.T) {
 
 func TestFormatIMFinalFromParts_usesAnswerOnly(t *testing.T) {
 	parts := IMStreamParts{
-		Mode:           IMStreamModeQuickQA,
+		Mode:              IMStreamModeQuickQA,
 		PipelineToolSteps: []IMToolStep{{ToolName: "query_understand", Success: true}},
-		ReasoningInner: "推理中",
-		AgentToolSteps: []IMToolStep{{ToolName: "grep_chunks", Pending: true}},
-		Answer:         "文明6是一款策略游戏。",
+		ReasoningInner:    "推理中",
+		AgentToolSteps:    []IMToolStep{{ToolName: "grep_chunks", Pending: true}},
+		Answer:            "文明6是一款策略游戏。",
 	}
 	got := FormatIMFinalFromParts(parts)
 	if got != "文明6是一款策略游戏。" {

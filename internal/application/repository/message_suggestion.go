@@ -61,7 +61,7 @@ func (r *messageSuggestionRepository) AcquireGeneration(
 	candidate *types.MessageSuggestionSet,
 	regenerate bool,
 ) (*types.MessageSuggestionSet, bool, error) {
-	now := time.Now()
+	now := time.Now().UTC()
 	leaseUntil := now.Add(3 * time.Minute)
 	candidate.Status = types.SuggestionStatusGenerating
 	candidate.LeaseUntil = &leaseUntil
@@ -157,6 +157,23 @@ func (r *messageSuggestionRepository) DeleteByMessageID(
 ) error {
 	return r.db.WithContext(ctx).
 		Where("tenant_id = ? AND session_id = ? AND assistant_message_id = ?", tenantID, sessionID, messageID).
+		Delete(&types.MessageSuggestionSet{}).Error
+}
+
+// DeleteByMessageIDs is the batch form of DeleteByMessageID. Rewind drops a
+// whole tail of the conversation at once and would otherwise issue one round
+// trip per deleted message while holding the rewind lock.
+func (r *messageSuggestionRepository) DeleteByMessageIDs(
+	ctx context.Context,
+	tenantID uint64,
+	sessionID string,
+	messageIDs []string,
+) error {
+	if len(messageIDs) == 0 {
+		return nil
+	}
+	return r.db.WithContext(ctx).
+		Where("tenant_id = ? AND session_id = ? AND assistant_message_id IN ?", tenantID, sessionID, messageIDs).
 		Delete(&types.MessageSuggestionSet{}).Error
 }
 

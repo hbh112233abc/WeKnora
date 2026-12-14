@@ -11,8 +11,12 @@ export const EMBED_SESSION_MARKER_PREFIX = 'embed_channel:'
 /** Mirrors backend types.SessionOwnerAPITenantKeyPrefix (sessions.user_id owner). */
 export const API_SESSION_OWNER_PREFIX = 'api_tenant_key:'
 
+/** Mirrors backend types.SessionOwnerAPIExternalUserPrefix. */
+export const API_EXTERNAL_USER_SESSION_OWNER_PREFIX = 'api_external_user:'
+
 export interface SessionForGrouping {
   id: string
+  kind?: '' | 'assistant'
   title?: string
   is_pinned?: boolean
   created_at?: string
@@ -20,6 +24,7 @@ export interface SessionForGrouping {
   im_platform?: string
   description?: string
   user_id?: string
+  parent_session_id?: string
   originalIndex?: number
 }
 
@@ -92,7 +97,11 @@ export function resolveSessionOrigin(session: SessionForGrouping): SessionOrigin
     const channelId = desc.slice(EMBED_SESSION_MARKER_PREFIX.length).trim()
     if (channelId) return { kind: 'embed', channelId }
   }
-  if ((session.user_id || '').startsWith(API_SESSION_OWNER_PREFIX)) {
+  const ownerId = session.user_id || ''
+  if (
+    ownerId.startsWith(API_SESSION_OWNER_PREFIX) ||
+    ownerId.startsWith(API_EXTERNAL_USER_SESSION_OWNER_PREFIX)
+  ) {
     return { kind: 'api' }
   }
   return { kind: 'web' }
@@ -135,11 +144,15 @@ export function classifyDateBucket(dateStr: string | undefined): DateBucketKey {
 
   const date = new Date(dateStr)
   const now = new Date()
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
-  const yesterday = new Date(today.getTime() - 24 * 60 * 60 * 1000)
-  const sevenDaysAgo = new Date(today.getTime() - 7 * 24 * 60 * 60 * 1000)
-  const thirtyDaysAgo = new Date(today.getTime() - 30 * 24 * 60 * 60 * 1000)
-  const oneYearAgo = new Date(today.getTime() - 365 * 24 * 60 * 60 * 1000)
+  const year = now.getFullYear()
+  const month = now.getMonth()
+  const day = now.getDate()
+
+  const today = new Date(year, month, day)
+  const yesterday = new Date(year, month, day - 1)
+  const sevenDaysAgo = new Date(year, month, day - 7)
+  const thirtyDaysAgo = new Date(year, month, day - 30)
+  const oneYearAgo = new Date(year, month, day - 365)
   const sessionDate = new Date(date.getFullYear(), date.getMonth(), date.getDate())
 
   if (sessionDate.getTime() >= today.getTime()) return 'today'
