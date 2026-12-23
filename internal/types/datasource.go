@@ -2,6 +2,7 @@ package types
 
 import (
 	"encoding/json"
+	"errors"
 	"log"
 	"strings"
 	"time"
@@ -11,13 +12,23 @@ import (
 	"gorm.io/gorm"
 )
 
+// ErrDataSourceSettingsConflict means the saved connector changed during a selection update.
+var ErrDataSourceSettingsConflict = errors.New("data source configuration changed; reload before retrying")
+
 // Data source types and constants
 const (
 	// Connector types
 	ConnectorTypeFeishu = "feishu"
 	// ConnectorTypeLark is Feishu's international edition (open.larksuite.com).
 	// It shares the Feishu connector; only the API host and tenant differ.
-	ConnectorTypeLark        = "lark"
+	ConnectorTypeLark = "lark"
+	// ConnectorTypeFeishuDrive is the Feishu Drive (云盘) mode: syncs documents
+	// under a user-supplied Drive folder_token, as opposed to a Wiki space.
+	// Shares the feishu connector package; only resource enumeration + fetch differ.
+	ConnectorTypeFeishuDrive = "feishu_drive"
+	// ConnectorTypeLarkDrive is the Lark (international) Drive mode, the
+	// international counterpart of ConnectorTypeFeishuDrive.
+	ConnectorTypeLarkDrive   = "lark_drive"
 	ConnectorTypeNotion      = "notion"
 	ConnectorTypeConfluence  = "confluence"
 	ConnectorTypeYuque       = "yuque"
@@ -25,10 +36,15 @@ const (
 	ConnectorTypeGoogleDrive = "google_drive"
 	ConnectorTypeOneDrive    = "onedrive"
 	ConnectorTypeDingTalk    = "dingtalk"
+	ConnectorTypeWecomDrive  = "wecom_drive"
 	ConnectorTypeWebCrawler  = "web_crawler"
 	ConnectorTypeSlack       = "slack"
 	ConnectorTypeIMAP        = "imap"
 	ConnectorTypeRSS         = "rss"
+	ConnectorTypeGitLab      = "gitlab"
+	ConnectorTypeIMA         = "ima"
+	ConnectorTypeSeafile     = "seafile"
+	ConnectorTypeNextcloud   = "nextcloud"
 
 	// Sync modes
 	SyncModeIncremental = "incremental"
@@ -135,40 +151,40 @@ func (d *DataSource) BeforeCreate(tx *gorm.DB) error {
 // SyncLog records the execution of a sync task
 type SyncLog struct {
 	// Unique identifier
-	ID string `json:"id" gorm:"type:varchar(36);primaryKey"`
+	ID string `json:"id" gorm:"type:varchar(36);primaryKey" extensions:"x-agent=sync_log_id"`
 
 	// Reference to the data source
-	DataSourceID string `json:"data_source_id" gorm:"index"`
+	DataSourceID string `json:"data_source_id" gorm:"index" extensions:"x-agent"`
 
 	// Workspace ID
 	TenantID uint64 `json:"tenant_id" gorm:"index"`
 
 	// Sync status: running, success, partial, failed, canceled
-	Status string `json:"status" gorm:"type:varchar(32);index"`
+	Status string `json:"status" gorm:"type:varchar(32);index" extensions:"x-agent"`
 
 	// Sync start time
-	StartedAt time.Time `json:"started_at"`
+	StartedAt time.Time `json:"started_at" extensions:"x-agent"`
 
 	// Sync completion time
-	FinishedAt *time.Time `json:"finished_at"`
+	FinishedAt *time.Time `json:"finished_at" extensions:"x-agent"`
 
 	// Total items fetched from source
-	ItemsTotal int `json:"items_total"`
+	ItemsTotal int `json:"items_total" extensions:"x-agent"`
 
 	// New items created in knowledge base
-	ItemsCreated int `json:"items_created"`
+	ItemsCreated int `json:"items_created" extensions:"x-agent"`
 
 	// Existing items updated
-	ItemsUpdated int `json:"items_updated"`
+	ItemsUpdated int `json:"items_updated" extensions:"x-agent"`
 
 	// Items deleted from knowledge base
-	ItemsDeleted int `json:"items_deleted"`
+	ItemsDeleted int `json:"items_deleted" extensions:"x-agent"`
 
 	// Items skipped (no changes detected)
-	ItemsSkipped int `json:"items_skipped"`
+	ItemsSkipped int `json:"items_skipped" extensions:"x-agent"`
 
 	// Items that failed to sync
-	ItemsFailed int `json:"items_failed"`
+	ItemsFailed int `json:"items_failed" extensions:"x-agent"`
 
 	// Error details if status is "failed"
 	ErrorMessage string `json:"error_message"`
@@ -265,16 +281,16 @@ func (d *DataSourceConfig) StripNonSecretCredentials(connectorType string) {
 // Resource represents a syncable resource (document, folder, space) from external system
 type Resource struct {
 	// Unique identifier in the external system
-	ExternalID string `json:"external_id"`
+	ExternalID string `json:"external_id" extensions:"x-agent"`
 
 	// Display name
-	Name string `json:"name"`
+	Name string `json:"name" extensions:"x-agent"`
 
 	// Resource type (document, folder, space, page, etc.)
-	Type string `json:"type"`
+	Type string `json:"type" extensions:"x-agent"`
 
 	// Optional description
-	Description string `json:"description"`
+	Description string `json:"description" extensions:"x-agent"`
 
 	// URL to access in external system
 	URL string `json:"url"`
@@ -283,10 +299,10 @@ type Resource struct {
 	ModifiedAt time.Time `json:"modified_at"`
 
 	// For hierarchical resources (parent ID if applicable)
-	ParentID string `json:"parent_id,omitempty"`
+	ParentID string `json:"parent_id,omitempty" extensions:"x-agent"`
 
 	// Whether this resource has children that can be expanded
-	HasChildren bool `json:"has_children,omitempty"`
+	HasChildren bool `json:"has_children,omitempty" extensions:"x-agent"`
 
 	// Additional metadata
 	Metadata map[string]interface{} `json:"metadata,omitempty"`
@@ -294,6 +310,11 @@ type Resource struct {
 
 // FetchedItem represents a single document/content item fetched from external source
 type FetchedItem struct {
+	// RetryOnFailure requires streaming ingestion to reject recorded failures
+	// before a connector checkpoints this item. Existing connectors retain their
+	// best-effort handling unless they explicitly opt in.
+	RetryOnFailure bool `json:"retry_on_failure,omitempty"`
+
 	// Unique ID in the external system
 	ExternalID string `json:"external_id"`
 
@@ -315,6 +336,9 @@ type FetchedItem struct {
 	// When last modified in external system
 	UpdatedAt time.Time `json:"updated_at"`
 
+	// When created in external system. Zero when the source does not expose it.
+	CreatedAt time.Time `json:"created_at"`
+
 	// Additional metadata to preserve
 	Metadata map[string]string `json:"metadata"`
 
@@ -323,6 +347,62 @@ type FetchedItem struct {
 
 	// Source resource ID (e.g., folder ID this document belongs to)
 	SourceResourceID string `json:"source_resource_id"`
+
+	// ReplacesSubtree, when true, tells ingestion to reconcile this item's
+	// sub-items: after the parent is (re)ingested, every existing knowledge item
+	// whose external_id starts with SubtreeChildPrefix(ExternalID) that is NOT
+	// listed in SubtreeKeep is deleted as stale. Used by connectors that fan one
+	// source node out into a parent document plus attachment/image sub-items
+	// (e.g. Feishu docx).
+	//
+	// PRECONDITIONS the sweep relies on — a connector setting this MUST honour:
+	//   1. Child external_ids are built with SubtreeChildID, so they share the
+	//      '#' prefix the sweep matches. A child ID without that prefix is never
+	//      swept (silently orphaned); an unrelated item that happens to start
+	//      with the prefix would be wrongly swept.
+	//   2. The parent is emitted (streaming) / listed (batch) no later than its
+	//      children, and SubtreeKeep already names every still-present child when
+	//      the parent is ingested. The sweep runs at parent-ingest time against
+	//      the PRIOR sync's children, so a child emitted after its parent's sweep
+	//      but absent from SubtreeKeep could be deleted right after being added.
+	ReplacesSubtree bool `json:"replaces_subtree,omitempty"`
+
+	// SubtreeKeep lists the external_ids of sub-items that still exist in the
+	// source this sync. Consulted only when ReplacesSubtree is true: the sweep
+	// preserves these children even if they could not be re-ingested this cycle
+	// (transient download/parse failure, or an unclassifiable filename), so a
+	// still-present attachment never loses its previously-synced good copy. Only
+	// children absent from this set — genuinely removed from the source — are
+	// swept.
+	//
+	// CONTRACT: an empty (or nil) SubtreeKeep with ReplacesSubtree=true means
+	// "keep nothing" and sweeps EVERY existing child under the prefix. That is
+	// correct for a node whose attachments all vanished, so a connector setting
+	// ReplacesSubtree MUST populate SubtreeKeep with every child still present.
+	// The field is consumed in-process (fetch → ingest, no serialization), so
+	// nil and empty are equivalent here; the omitempty tag is for API/debug
+	// exposure only and must not be relied on to distinguish "unset" from "empty".
+	SubtreeKeep []string `json:"subtree_keep,omitempty"`
+}
+
+// SubtreeChildID builds the external_id of a sub-item fanned out from a parent
+// source node — e.g. a docx node's attachment or embedded image. The shape is
+// "<parentExternalID>#<kind>#<token>". The '#' separator is the contract the
+// subtree sweep depends on (see SubtreeChildPrefix and FetchedItem.ReplacesSubtree):
+// producers MUST build child IDs with this helper so the producer and the sweep
+// consumer share one source of truth. kind is a short discriminator ("file",
+// "image"); token is the source system's id for the child and is assumed to be
+// '#'-free (Feishu/Notion/etc. tokens are).
+func SubtreeChildID(parentExternalID, kind, token string) string {
+	return parentExternalID + "#" + kind + "#" + token
+}
+
+// SubtreeChildPrefix is the external_id prefix that matches every child of a
+// parent node built with SubtreeChildID. The sweep deletes prior children whose
+// external_id starts with this prefix and are absent from SubtreeKeep. It must
+// move in lockstep with SubtreeChildID: both encode the same '#' separator.
+func SubtreeChildPrefix(parentExternalID string) string {
+	return parentExternalID + "#"
 }
 
 // SyncCursor represents the position/state for incremental sync
@@ -358,11 +438,30 @@ type SyncResult struct {
 	// Items that failed
 	Failed int `json:"failed"`
 
+	// Deleted items whose KB deletion failed (a subset of Failed). Past the
+	// connector cursor, so normally only a later full sync retries them.
+	DeletionFailed int `json:"deletion_failed,omitempty"`
+
 	// Per-item failure samples (capped), shown in the sync-log UI.
 	Errors []SyncItemError `json:"errors,omitempty"`
 
+	// Per-item source-deletion samples (capped), shown in the sync-log UI.
+	DeletedItems []SyncDeletedItem `json:"deleted_items,omitempty"`
+
 	// Updated cursor for next incremental sync
 	NextCursor *SyncCursor `json:"next_cursor,omitempty"`
+}
+
+// MetaKeySelectedResourceDeleted marks an IsDeleted FetchedItem emitted when a
+// directly selected resource in config.resource_ids has been deleted upstream.
+const MetaKeySelectedResourceDeleted = "selected_resource_deleted"
+
+// SyncDeletedItem records one document or selected resource deleted in the
+// external source system, surfaced in the sync-log drawer and resource picker.
+type SyncDeletedItem struct {
+	ExternalID       string `json:"external_id,omitempty"`
+	SourceResourceID string `json:"source_resource_id,omitempty"`
+	Title            string `json:"title,omitempty"`
 }
 
 // SyncItemError is one user-facing failure sample. It carries a stable i18n
@@ -418,6 +517,9 @@ type DataSourceSyncPayload struct {
 	Initiator TaskInitiator `json:"initiator,omitempty"`
 	// Trigger distinguishes a user-requested run from a scheduler-created run.
 	Trigger string `json:"trigger,omitempty"`
+	// Language is the requester's locale for manual syncs; scheduled syncs
+	// leave it empty and use the deployment default.
+	Language string `json:"language,omitempty"`
 
 	// Data source ID to sync
 	DataSourceID string `json:"data_source_id"`

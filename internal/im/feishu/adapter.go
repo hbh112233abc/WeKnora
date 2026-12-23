@@ -22,24 +22,34 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Tencent/WeKnora/internal/im"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/utils"
 	"github.com/gin-gonic/gin"
+	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
 
-// Compile-time check that Adapter implements im.StreamSender and im.FileDownloader.
-var _ im.StreamSender = (*Adapter)(nil)
-var _ im.FileDownloader = (*Adapter)(nil)
+// Compile-time checks for the optional IM capabilities implemented by Adapter.
+var (
+	_ im.StreamSender             = (*Adapter)(nil)
+	_ im.FullOutputProgressSender = (*Adapter)(nil)
+	_ im.FileDownloader           = (*Adapter)(nil)
+)
 
-var httpClient = &http.Client{Timeout: 10 * time.Second}
+var httpClient = utils.NewSSRFSafeHTTPClient(utils.SSRFSafeHTTPClientConfig{
+	Timeout:      10 * time.Second,
+	MaxRedirects: 5,
+})
 
 // Adapter implements im.Adapter for Feishu/Lark.
 type Adapter struct {
@@ -49,14 +59,34 @@ type Adapter struct {
 	verificationToken string
 	encryptKey        string
 
+	// apiBaseURL overrides the region's Open Platform API origin. Empty defaults
+	// to region.OpenBaseURL; set to a reverse-proxy origin for private/internal
+	// deployments that cannot reach open.feishu.cn directly.
+	apiBaseURL string
+
 	// Token cache
 	tokenMu    sync.Mutex
 	tokenCache string
 	tokenExpAt time.Time
+
+	// botOpenID is this app's own bot open_id. Feishu reports every bot
+	// mention with mentioned_type == "bot"; the open_id is what distinguishes
+	// this bot from other bots in the same group.
+	botOpenIDMu sync.Mutex
+	botOpenID   string
 }
 
 // NewAdapter creates a new adapter for the given region (RegionFeishu or RegionLark).
-func NewAdapter(region Region, appID, appSecret, verificationToken, encryptKey string) *Adapter {
+// apiBaseURL overrides the Open Platform API origin (empty uses the region
+// default); it is validated for scheme and SSRF safety before use.
+func NewAdapter(region Region, appID, appSecret, verificationToken, encryptKey, apiBaseURL string) (*Adapter, error) {
+	apiBaseURL = strings.TrimRight(strings.TrimSpace(apiBaseURL), "/")
+	if err := validateAPIBaseURL(apiBaseURL, region.OpenBaseURL); err != nil {
+		return nil, err
+	}
+	if apiBaseURL == "" {
+		apiBaseURL = region.OpenBaseURL
+	}
 	startStreamReaper()
 	return &Adapter{
 		region:            region,
@@ -64,13 +94,84 @@ func NewAdapter(region Region, appID, appSecret, verificationToken, encryptKey s
 		appSecret:         appSecret,
 		verificationToken: verificationToken,
 		encryptKey:        encryptKey,
+		apiBaseURL:        apiBaseURL,
+	}, nil
+}
+
+// BotOpenID returns the app's own bot open_id, fetching and caching it on the
+// first use. Both the WebSocket and webhook event paths use this value to
+// distinguish a mention of this bot from mentions of other bots in a group.
+func (a *Adapter) BotOpenID(ctx context.Context) (string, error) {
+	a.botOpenIDMu.Lock()
+	defer a.botOpenIDMu.Unlock()
+
+	if a.botOpenID != "" {
+		return a.botOpenID, nil
 	}
+
+	accessToken, err := a.getTenantAccessToken(ctx)
+	if err != nil {
+		return "", fmt.Errorf("get access token: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.api("/open-apis/bot/v3/info"), nil)
+	if err != nil {
+		return "", fmt.Errorf("create bot info request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("request bot info: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	var result struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+		Bot  struct {
+			OpenID string `json:"open_id"`
+		} `json:"bot"`
+	}
+	if err := im.DecodeIMResponse(resp.Body, &result); err != nil {
+		return "", fmt.Errorf("decode bot info: %w", err)
+	}
+	if result.Code != 0 {
+		return "", fmt.Errorf("bot info error: code=%d msg=%s", result.Code, result.Msg)
+	}
+	if result.Bot.OpenID == "" {
+		return "", fmt.Errorf("bot info response missing open_id")
+	}
+
+	a.botOpenID = result.Bot.OpenID
+	return a.botOpenID, nil
+}
+
+// validateAPIBaseURL checks that a custom Feishu/Lark API base URL uses an
+// http(s) scheme and passes SSRF validation. Empty or the region default is
+// allowed without further checks. Mirrors wecom.validateEndpointURL but allows
+// plain http for internal-network reverse proxies that terminate TLS at nginx.
+func validateAPIBaseURL(endpoint, defaultEndpoint string) error {
+	if endpoint == "" || endpoint == defaultEndpoint {
+		return nil
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return fmt.Errorf("invalid api_base_url: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("api_base_url must use http(s):// scheme, got %s://", u.Scheme)
+	}
+	if err := utils.ValidateURLForSSRF(endpoint); err != nil {
+		return fmt.Errorf("%w (for private deployments on internal networks, add the hostname to SSRF_WHITELIST)", err)
+	}
+	return nil
 }
 
 // api builds an Open Platform API URL on this adapter's cloud. path is a format
 // string beginning with "/open-apis/"; args fill its verbs.
 func (a *Adapter) api(path string, args ...any) string {
-	return a.region.OpenBaseURL + fmt.Sprintf(path, args...)
+	return a.apiBaseURL + fmt.Sprintf(path, args...)
 }
 
 // startStreamReaper starts a background goroutine (once) that periodically
@@ -83,21 +184,45 @@ func startStreamReaper() {
 			defer ticker.Stop()
 			for {
 				select {
-				case <-ticker.C:
-					cutoff := time.Now().Add(-streamOrphanTTL)
-					feishuStreamsMu.Lock()
-					for id, state := range feishuStreams {
-						if state.createdAt.Before(cutoff) {
-							delete(feishuStreams, id)
-						}
-					}
-					feishuStreamsMu.Unlock()
+				case now := <-ticker.C:
+					reapOrphanStreams(now)
 				case <-reaperStopCh:
 					return
 				}
 			}
 		}()
 	})
+}
+
+func reapOrphanStreams(now time.Time) {
+	feishuStreamsMu.Lock()
+	defer feishuStreamsMu.Unlock()
+	for id, state := range feishuStreams {
+		if state.ownerDone != nil {
+			select {
+			case <-state.ownerDone:
+			default:
+				// Full-output QA can be silent for longer than the orphan TTL.
+				// Keep a grace period after cancellation for final delivery too.
+				state.lastActivityAt = now
+				continue
+			}
+		}
+		if state.lastActivityAt.Before(now.Add(-streamOrphanTTL)) {
+			delete(feishuStreams, id)
+		}
+	}
+}
+
+func lookupStream(streamID string) (*feishuStreamState, bool) {
+	feishuStreamsMu.Lock()
+	defer feishuStreamsMu.Unlock()
+	state, ok := feishuStreams[streamID]
+	if ok {
+		// Attempts count as activity even when the remote API rejects an update.
+		state.lastActivityAt = time.Now()
+	}
+	return state, ok
 }
 
 // StopStreamReaper stops the background stream reaper goroutine.
@@ -116,13 +241,20 @@ func (a *Adapter) Platform() im.Platform {
 	return a.region.Platform
 }
 
+// SupportsFullOutputProgress reports that StartStream immediately sends a
+// visible, replaceable thinking card suitable for full-output mode.
+func (a *Adapter) SupportsFullOutputProgress() bool {
+	return true
+}
+
 // VerifyCallback verifies the Feishu event callback by checking the verification token.
 // If no verification token is configured (e.g., WebSocket mode), skip verification.
 func (a *Adapter) VerifyCallback(c *gin.Context) error {
 	if a.verificationToken == "" {
-		return nil
+		return fmt.Errorf("webhook verification secret is required")
 	}
 
+	im.LimitWebhookBody(c)
 	bodyBytes, err := io.ReadAll(c.Request.Body)
 	if err != nil {
 		return fmt.Errorf("read body: %w", err)
@@ -162,6 +294,7 @@ func (a *Adapter) VerifyCallback(c *gin.Context) error {
 
 // HandleURLVerification handles the Feishu URL verification challenge.
 func (a *Adapter) HandleURLVerification(c *gin.Context) bool {
+	im.LimitWebhookBody(c)
 	bodyBytes, err := io.ReadAll(c.Request.Body)
 	if err != nil {
 		return false
@@ -218,13 +351,14 @@ type feishuEvent struct {
 }
 
 type feishuMessage struct {
-	MessageID   string `json:"message_id"`
-	RootID      string `json:"root_id"`
-	ParentID    string `json:"parent_id"`
-	MessageType string `json:"message_type"`
-	ChatType    string `json:"chat_type"`
-	ChatID      string `json:"chat_id"`
-	Content     string `json:"content"`
+	MessageID   string                 `json:"message_id"`
+	RootID      string                 `json:"root_id"`
+	ParentID    string                 `json:"parent_id"`
+	MessageType string                 `json:"message_type"`
+	ChatType    string                 `json:"chat_type"`
+	ChatID      string                 `json:"chat_id"`
+	Content     string                 `json:"content"`
+	Mentions    []*larkim.MentionEvent `json:"mentions,omitempty"`
 }
 
 type feishuSender struct {
@@ -237,6 +371,7 @@ type feishuSenderID struct {
 
 // ParseCallback parses a Feishu event callback into a unified IncomingMessage.
 func (a *Adapter) ParseCallback(c *gin.Context) (*im.IncomingMessage, error) {
+	im.LimitWebhookBody(c)
 	bodyBytes, err := io.ReadAll(c.Request.Body)
 	if err != nil {
 		return nil, fmt.Errorf("read body: %w", err)
@@ -279,6 +414,24 @@ func (a *Adapter) ParseCallback(c *gin.Context) (*im.IncomingMessage, error) {
 	}
 	msg := eventBody.Event.Message
 
+	// Keep webhook delivery in sync with the WebSocket path. In group chats
+	// Feishu may deliver every message when the app has the "receive all group
+	// messages" permission; only continue when this app's own bot is mentioned.
+	botOpenID := ""
+	if msg.ChatType == "group" {
+		botOpenID, err = a.BotOpenID(c.Request.Context())
+		if err != nil {
+			logger.Warnf(c.Request.Context(),
+				"[%s] failed to resolve bot open_id; ignoring group message: %v", a.region.Label, err)
+			return nil, nil
+		}
+		if !mentionsBot(botOpenID, msg.Mentions) {
+			logger.Infof(c.Request.Context(),
+				"[%s] ignoring group message without this bot mention: msg_id=%q", a.region.Label, msg.MessageID)
+			return nil, nil
+		}
+	}
+
 	// Compute thread ID: use root_id for threaded replies, or message_id for top-level messages.
 	threadID := msg.RootID
 	if threadID == "" {
@@ -309,18 +462,7 @@ func (a *Adapter) ParseCallback(c *gin.Context) (*im.IncomingMessage, error) {
 			return nil, fmt.Errorf("unmarshal text content: %w", err)
 		}
 
-		// Strip @bot mention from group messages
-		content := textContent.Text
-		if chatType == im.ChatTypeGroup {
-			for strings.HasPrefix(content, "@_user_") {
-				idx := strings.Index(content, " ")
-				if idx >= 0 {
-					content = content[idx+1:]
-				} else {
-					break
-				}
-			}
-		}
+		content := renderTextMentions(textContent.Text, msg.Mentions, botOpenID, chatType)
 
 		return &im.IncomingMessage{
 			Platform:    a.region.Platform,
@@ -396,8 +538,9 @@ func (a *Adapter) ParseCallback(c *gin.Context) (*im.IncomingMessage, error) {
 			var lineText strings.Builder
 			for _, elem := range line {
 				var tag struct {
-					Tag  string `json:"tag"`
-					Text string `json:"text"`
+					Tag    string `json:"tag"`
+					Text   string `json:"text"`
+					UserID string `json:"user_id"`
 				}
 				if err := json.Unmarshal(elem, &tag); err != nil {
 					continue
@@ -405,6 +548,8 @@ func (a *Adapter) ParseCallback(c *gin.Context) (*im.IncomingMessage, error) {
 				switch tag.Tag {
 				case "text", "a":
 					lineText.WriteString(tag.Text)
+				case "at":
+					lineText.WriteString(renderPostMention(tag.UserID, msg.Mentions, botOpenID, chatType))
 				}
 			}
 			if t := strings.TrimSpace(lineText.String()); t != "" {
@@ -413,17 +558,7 @@ func (a *Adapter) ParseCallback(c *gin.Context) (*im.IncomingMessage, error) {
 		}
 
 		content := strings.Join(textParts, "\n")
-		if chatType == im.ChatTypeGroup {
-			for strings.HasPrefix(content, "@_user_") {
-				idx := strings.Index(content, " ")
-				if idx >= 0 {
-					content = content[idx+1:]
-				} else {
-					break
-				}
-			}
-		}
-		content = strings.TrimSpace(content)
+		content = strings.TrimSpace(renderTextMentions(content, msg.Mentions, botOpenID, chatType))
 		if content == "" {
 			return nil, nil
 		}
@@ -458,13 +593,42 @@ func (a *Adapter) ParseCallback(c *gin.Context) (*im.IncomingMessage, error) {
 // type), we retry once via the plain "send message" API so the reply still
 // reaches the user.
 func (a *Adapter) SendReply(ctx context.Context, incoming *im.IncomingMessage, reply *im.ReplyMessage) error {
+	for _, text := range splitTextReply(reply.Content) {
+		if err := a.sendTextReply(ctx, incoming, text); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Keep even worst-case JSON escaping below 20 KiB, including the surrounding
+// payload, so a long final answer can use the plain-message fallback safely.
+const textReplyChunkBytes = 2 * 1024
+
+func splitTextReply(text string) []string {
+	var parts []string
+	for len(text) > textReplyChunkBytes {
+		cut := textReplyChunkBytes
+		for !utf8.RuneStart(text[cut]) {
+			cut--
+		}
+		if newline := strings.LastIndexByte(text[:cut], '\n'); newline >= cut/2 {
+			cut = newline + 1
+		}
+		parts = append(parts, text[:cut])
+		text = text[cut:]
+	}
+	return append(parts, text)
+}
+
+func (a *Adapter) sendTextReply(ctx context.Context, incoming *im.IncomingMessage, text string) error {
 	accessToken, err := a.getTenantAccessToken(ctx)
 	if err != nil {
 		return fmt.Errorf("get access token: %w", err)
 	}
 
 	// Build text message content
-	content, _ := json.Marshal(map[string]string{"text": reply.Content})
+	content, _ := json.Marshal(map[string]string{"text": text})
 
 	// Reply payload (no receive_id — the path message_id locates the chat)
 	replyPayload := map[string]interface{}{
@@ -585,7 +749,7 @@ func (a *Adapter) postFeishuMessage(ctx context.Context, accessToken, url string
 		Code int    `json:"code"`
 		Msg  string `json:"msg"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := im.DecodeIMResponse(resp.Body, &result); err != nil {
 		return 0, "", fmt.Errorf("decode response: %w", err)
 	}
 	return result.Code, result.Msg, nil
@@ -652,17 +816,44 @@ func (a *Adapter) DownloadFile(ctx context.Context, msg *im.IncomingMessage) (io
 	// Use the original file name from the message, or extract from Content-Disposition
 	fileName := msg.FileName
 	if fileName == "" {
-		if cd := resp.Header.Get("Content-Disposition"); cd != "" {
-			if idx := strings.Index(cd, "filename="); idx >= 0 {
-				fileName = strings.Trim(cd[idx+len("filename="):], "\" ")
-			}
-		}
+		fileName = contentDispositionFilename(resp.Header.Get("Content-Disposition"))
 	}
 	if fileName == "" {
 		fileName = msg.FileKey
 	}
 
 	return resp.Body, fileName, nil
+}
+
+// contentDispositionFilename extracts a filename using the standard parser so
+// quoted parameters and RFC 5987 filename* are decoded correctly. A fallback
+// keeps accepting malformed headers emitted by some proxies.
+func contentDispositionFilename(cd string) string {
+	if cd == "" {
+		return ""
+	}
+	if _, params, err := mime.ParseMediaType(cd); err == nil {
+		if name := params["filename"]; name != "" {
+			return name
+		}
+	}
+	idx := strings.Index(cd, "filename=")
+	if idx < 0 {
+		return ""
+	}
+	value := strings.TrimSpace(cd[idx+len("filename="):])
+	if value == "" {
+		return ""
+	}
+	if value[0] == '"' {
+		if end := strings.IndexByte(value[1:], '"'); end >= 0 {
+			return value[1 : end+1]
+		}
+	}
+	if semi := strings.IndexByte(value, ';'); semi >= 0 {
+		value = value[:semi]
+	}
+	return strings.Trim(strings.TrimSpace(value), "\"")
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -672,7 +863,7 @@ func (a *Adapter) DownloadFile(ctx context.Context, msg *im.IncomingMessage) (io
 //  1. POST  /cardkit/v1/cards                                      — create card entity
 //  2. POST  /im/v1/messages  content={"type":"card","data":{"card_id":"…"}} — send card
 //  3. PUT   /cardkit/v1/cards/{id}/elements/{eid}/content          — stream element content
-//  4. PATCH /cardkit/v1/cards/{id}/settings                        — set streaming_mode=false
+//  4. PATCH /cardkit/v1/cards/{id}/settings                        — finalize streaming and summary
 //
 // Reference: https://github.com/larksuite/openclaw-lark (official Lark plugin)
 //            https://open.feishu.cn/document/cardkit-v1/streaming-updates-openapi-overview
@@ -687,14 +878,16 @@ const (
 type feishuStreamState struct {
 	mu         sync.Mutex
 	content    strings.Builder
-	seq        int64     // strictly incrementing sequence for CardKit API
-	createdAt  time.Time // for orphan stream detection
-	firstChunk bool      // true after the first real content chunk clears the placeholder
+	contentSeq int64 // sequence of the last successfully sent content
+	seq        int64 // strictly incrementing sequence for CardKit API
+	// Protected by feishuStreamsMu, independently of content/sequence updates.
+	lastActivityAt time.Time
+	ownerDone      <-chan struct{}
 }
 
 const (
-	// streamOrphanTTL is the maximum lifetime of a stream entry before it's
-	// considered orphaned (e.g., EndStream was never called due to an error).
+	// streamOrphanTTL bounds idle state after its request ends, or when the
+	// caller supplies a context without cancellation. It is not a QA deadline.
 	streamOrphanTTL = 5 * time.Minute
 	// streamReaperInterval is how often the reaper scans for orphaned streams.
 	streamReaperInterval = 1 * time.Minute
@@ -711,6 +904,16 @@ var (
 func (s *feishuStreamState) nextSeq() int {
 	s.seq++
 	return int(s.seq)
+}
+
+func cardSummaryPreview(content string) string {
+	content = feishuMarkdownImageRe.ReplaceAllString(content, "${1}")
+	content = feishuMarkdownLinkRe.ReplaceAllString(content, "${1}")
+	preview := []rune(strings.Join(strings.Fields(content), " "))
+	if len(preview) > 120 {
+		preview = preview[:120]
+	}
+	return string(preview)
 }
 
 // buildStreamingCardJSON builds a Card JSON 2.0 with streaming_mode enabled.
@@ -763,7 +966,7 @@ func (a *Adapter) StartStream(ctx context.Context, incoming *im.IncomingMessage)
 
 	// 3. Track stream state
 	feishuStreamsMu.Lock()
-	feishuStreams[cardID] = &feishuStreamState{createdAt: time.Now()}
+	feishuStreams[cardID] = &feishuStreamState{lastActivityAt: time.Now(), ownerDone: ctx.Done()}
 	feishuStreamsMu.Unlock()
 
 	logger.Infof(ctx, "[%s] Streaming started: card_id=%s", a.region.Label, cardID)
@@ -776,19 +979,12 @@ func (a *Adapter) UpdateStreamContent(ctx context.Context, incoming *im.Incoming
 		return nil
 	}
 
-	feishuStreamsMu.Lock()
-	state, ok := feishuStreams[streamID]
-	feishuStreamsMu.Unlock()
+	state, ok := lookupStream(streamID)
 	if !ok {
 		return fmt.Errorf("unknown stream ID: %s", streamID)
 	}
 
 	state.mu.Lock()
-	if !state.firstChunk {
-		state.firstChunk = true
-	}
-	state.content.Reset()
-	state.content.WriteString(fullContent)
 	seq := state.nextSeq()
 	state.mu.Unlock()
 
@@ -802,7 +998,18 @@ func (a *Adapter) UpdateStreamContent(ctx context.Context, incoming *im.Incoming
 	// (uploading on demand) so the card update does not fail with 200570.
 	content := a.resolveMarkdownImages(ctx, accessToken, fullContent)
 
-	return a.cardkitUpdateElement(ctx, accessToken, streamID, streamingElementID, content, seq)
+	if err := a.cardkitUpdateElement(ctx, accessToken, streamID, streamingElementID, content, seq); err != nil {
+		return err
+	}
+
+	state.mu.Lock()
+	if int64(seq) > state.contentSeq {
+		state.content.Reset()
+		state.content.WriteString(fullContent)
+		state.contentSeq = int64(seq)
+	}
+	state.mu.Unlock()
+	return nil
 }
 
 // FinalizeStream replaces the card with answer-only content.
@@ -815,29 +1022,39 @@ func (a *Adapter) SendStreamChunk(ctx context.Context, incoming *im.IncomingMess
 	return a.UpdateStreamContent(ctx, incoming, streamID, content)
 }
 
-// EndStream disables streaming_mode and cleans up state.
+// EndStream disables streaming_mode, replaces the temporary summary, and cleans up state.
 func (a *Adapter) EndStream(ctx context.Context, incoming *im.IncomingMessage, streamID string) error {
-	feishuStreamsMu.Lock()
-	state, ok := feishuStreams[streamID]
-	delete(feishuStreams, streamID)
-	feishuStreamsMu.Unlock()
+	state, ok := lookupStream(streamID)
+	if !ok {
+		return fmt.Errorf("unknown stream ID: %s", streamID)
+	}
 
 	accessToken, err := a.getTenantAccessToken(ctx)
 	if err != nil {
 		return fmt.Errorf("get access token: %w", err)
 	}
 
-	var seq int
-	if ok {
-		state.mu.Lock()
-		seq = state.nextSeq()
-		state.mu.Unlock()
+	var finalSummary *string
+	state.mu.Lock()
+	seq := state.nextSeq()
+	preview := cardSummaryPreview(state.content.String())
+	if preview != "" {
+		finalSummary = &preview
 	}
+	state.mu.Unlock()
 
-	// Turn off streaming_mode to remove loading indicator
-	if err := a.cardkitSetStreaming(ctx, accessToken, streamID, false, seq); err != nil {
-		logger.Warnf(ctx, "[%s] Failed to disable streaming_mode: %v", a.region.Label, err)
+	// Always close streaming_mode under config (CardKit rejects a top-level
+	// streaming_mode field). Attach a summary only when we have delivered text;
+	// an empty summary would leave the create-time "thinking" preview in place
+	// or blank the chat list unexpectedly.
+	if err := a.cardkitSetStreaming(ctx, accessToken, streamID, false, finalSummary, seq); err != nil {
+		return fmt.Errorf("disable streaming_mode: %w", err)
 	}
+	feishuStreamsMu.Lock()
+	if feishuStreams[streamID] == state {
+		delete(feishuStreams, streamID)
+	}
+	feishuStreamsMu.Unlock()
 
 	logger.Infof(ctx, "[%s] Streaming ended: card_id=%s", a.region.Label, streamID)
 	return nil
@@ -867,7 +1084,7 @@ func (a *Adapter) cardkitCreate(ctx context.Context, accessToken, cardJSON strin
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := im.ReadIMResponse(resp.Body)
 	if err != nil {
 		return "", fmt.Errorf("read response: %w", err)
 	}
@@ -949,7 +1166,7 @@ func (a *Adapter) cardkitUpdateElement(ctx context.Context, accessToken, cardID,
 		Code int    `json:"code"`
 		Msg  string `json:"msg"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := im.DecodeIMResponse(resp.Body, &result); err != nil {
 		return fmt.Errorf("decode: %w", err)
 	}
 	if result.Code != 0 {
@@ -968,8 +1185,15 @@ func (a *Adapter) cardkitUpdateElement(ctx context.Context, accessToken, cardID,
 // reaches the card we must download each referenced image and re-upload it to
 // Feishu to obtain a usable image_key.
 
-// feishuMarkdownImageRe matches a markdown image whose target is an http(s) URL.
-var feishuMarkdownImageRe = regexp.MustCompile(`!\[([^\]]*)\]\((https?://[^)\s]+)\)`)
+// feishuMarkdownImageRe matches every markdown image. Only http(s) targets can
+// be uploaded to an image_key; unresolved internal handles (resource://,
+// local://, minio://, …) are not valid Feishu image keys, so
+// resolveMarkdownImages degrades them instead of leaving ![]() in the card.
+var feishuMarkdownImageRe = regexp.MustCompile(`!\[([^\]]*)\]\(([^)\s]+)\)`)
+
+// feishuMarkdownLinkRe matches a markdown link whose target is an http(s) URL.
+// Applied after image stripping so signed image URLs are not left as links.
+var feishuMarkdownLinkRe = regexp.MustCompile(`\[([^\]]*)\]\((https?://[^)\s]+)\)`)
 
 // feishuMaxImageBytes caps the download size of an image before uploading to
 // Feishu (Feishu's limit is 10MB; keep a small margin).
@@ -995,26 +1219,47 @@ func imageCacheKey(rawURL string) string {
 }
 
 // resolveMarkdownImages replaces the URL inside every ![alt](httpURL) with a
-// Feishu image_key. On failure it degrades the image to a plain text link so the
-// rest of the card still renders instead of failing the whole update.
+// Feishu image_key. On failure, or when the storage resolver left an internal
+// handle unresolved, it degrades the image so the rest of the card still
+// renders instead of failing the whole update. HTTP(S) targets become a
+// markdown link (Feishu accepts only http/https hrefs); other schemes become
+// plain text, because [text](resource://…) is also rejected as an illegal link.
 func (a *Adapter) resolveMarkdownImages(ctx context.Context, accessToken, content string) string {
 	if !strings.Contains(content, "![") {
 		return content
 	}
+	fallback := func(alt, rawURL string) string {
+		if alt == "" {
+			alt = a.region.ImageFallbackLabel
+		}
+		if isHTTPImageURL(rawURL) {
+			return fmt.Sprintf("[%s](%s)", alt, rawURL)
+		}
+		return alt
+	}
 	return feishuMarkdownImageRe.ReplaceAllStringFunc(content, func(match string) string {
 		sub := feishuMarkdownImageRe.FindStringSubmatch(match)
+		if len(sub) < 3 {
+			return match
+		}
 		alt, rawURL := sub[1], sub[2]
+		if !isHTTPImageURL(rawURL) {
+			return fallback(alt, rawURL)
+		}
 		imgKey, err := a.imageKeyForURL(ctx, accessToken, rawURL)
 		if err != nil || imgKey == "" {
 			logger.Warnf(ctx, "[%s] image upload failed, degrading to link: url=%s err=%v", a.region.Label, rawURL, err)
-			label := alt
-			if label == "" {
-				label = a.region.ImageFallbackLabel
-			}
-			return fmt.Sprintf("[%s](%s)", label, rawURL)
+			return fallback(alt, rawURL)
 		}
 		return fmt.Sprintf("![%s](%s)", alt, imgKey)
 	})
+}
+
+// isHTTPImageURL reports whether rawURL is an http(s) URL. Scheme match is
+// case-insensitive: IM rewrite may emit HTTPS:// from a configured proxy domain.
+func isHTTPImageURL(rawURL string) bool {
+	lower := strings.ToLower(rawURL)
+	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
 }
 
 // imageKeyForURL returns a Feishu image_key for the given URL, uploading it if
@@ -1112,7 +1357,7 @@ func (a *Adapter) uploadImageFromURL(ctx context.Context, accessToken, rawURL st
 			ImageKey string `json:"image_key"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := im.DecodeIMResponse(resp.Body, &result); err != nil {
 		return "", fmt.Errorf("decode upload response: %w", err)
 	}
 	if result.Code != 0 {
@@ -1124,12 +1369,18 @@ func (a *Adapter) uploadImageFromURL(ctx context.Context, accessToken, rawURL st
 	return result.Data.ImageKey, nil
 }
 
-// cardkitSetStreaming updates the card's streaming_mode setting.
+// cardkitSetStreaming updates streaming_mode and, when available, the final summary.
 // PATCH /open-apis/cardkit/v1/cards/:card_id/settings
-func (a *Adapter) cardkitSetStreaming(ctx context.Context, accessToken, cardID string, streaming bool, sequence int) error {
-	settings, _ := json.Marshal(map[string]interface{}{
+func (a *Adapter) cardkitSetStreaming(
+	ctx context.Context, accessToken, cardID string, streaming bool, finalSummary *string, sequence int,
+) error {
+	config := map[string]interface{}{
 		"streaming_mode": streaming,
-	})
+	}
+	if finalSummary != nil && strings.TrimSpace(*finalSummary) != "" {
+		config["summary"] = map[string]string{"content": *finalSummary}
+	}
+	settings, _ := json.Marshal(map[string]interface{}{"config": config})
 	payload, _ := json.Marshal(map[string]interface{}{
 		"settings": string(settings),
 		"sequence": sequence,
@@ -1153,7 +1404,7 @@ func (a *Adapter) cardkitSetStreaming(ctx context.Context, accessToken, cardID s
 		Code int    `json:"code"`
 		Msg  string `json:"msg"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := im.DecodeIMResponse(resp.Body, &result); err != nil {
 		return fmt.Errorf("decode: %w", err)
 	}
 	if result.Code != 0 {
@@ -1197,7 +1448,7 @@ func (a *Adapter) getTenantAccessToken(ctx context.Context) (string, error) {
 		TenantAccessToken string `json:"tenant_access_token"`
 		Expire            int    `json:"expire"` // seconds
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := im.DecodeIMResponse(resp.Body, &result); err != nil {
 		return "", fmt.Errorf("decode response: %w", err)
 	}
 	if result.Code != 0 {
@@ -1234,8 +1485,13 @@ func (a *Adapter) decrypt(encrypted string) ([]byte, error) {
 		return nil, fmt.Errorf("new cipher: %w", err)
 	}
 
-	if len(ciphertext) < aes.BlockSize {
-		return nil, fmt.Errorf("ciphertext too short")
+	// CBC decrypts block by block and panics on a partial block, so the length
+	// must be checked here: this runs on the webhook body before the
+	// verification token is compared.
+	if len(ciphertext) < aes.BlockSize || len(ciphertext)%aes.BlockSize != 0 {
+		return nil, fmt.Errorf(
+			"ciphertext length %d is not a positive multiple of the %d-byte AES block", len(ciphertext), aes.BlockSize,
+		)
 	}
 
 	iv := ciphertext[:aes.BlockSize]

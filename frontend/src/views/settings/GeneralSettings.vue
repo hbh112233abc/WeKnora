@@ -20,9 +20,11 @@
             style="width: 280px;"
           >
             <t-option value="zh-CN" :label="$t('language.zhCN')">{{ $t('language.zhCN') }}</t-option>
+            <t-option value="zh-TW" :label="$t('language.zhTW')">{{ $t('language.zhTW') }}</t-option>
             <t-option value="en-US" :label="$t('language.enUS')">{{ $t('language.enUS') }}</t-option>
             <t-option value="ru-RU" :label="$t('language.ruRU')">{{ $t('language.ruRU') }}</t-option>
             <t-option value="ko-KR" :label="$t('language.koKR')">{{ $t('language.koKR') }}</t-option>
+            <t-option value="ja-JP" :label="$t('language.jaJP')">{{ $t('language.jaJP') }}</t-option>
           </t-select>
         </div>
       </div>
@@ -121,6 +123,8 @@
         </div>
       </div>
 
+      <HostApprovalDefaultSetting v-if="authStore.isLiteMode" />
+
       <!-- 自动下载更新开关 (Lite edition only) -->
       <div class="setting-row" v-if="authStore.isLiteMode">
         <div class="setting-info">
@@ -141,9 +145,11 @@
 import { ref, onMounted, computed, watch } from 'vue'
 import { MessagePlugin } from 'tdesign-vue-next'
 import { useI18n } from 'vue-i18n'
+import { normalizeMainLocale, setI18nLanguage } from '@/i18n'
 import { useSettingsStore } from '@/stores/settings'
 import { useAuthStore } from '@/stores/auth'
 import { useTheme, type ThemeMode } from '@/composables/useTheme'
+import HostApprovalDefaultSetting from './components/HostApprovalDefaultSetting.vue'
 import {
   useFont,
   SANS_STACKS,
@@ -169,13 +175,14 @@ const {
 } = useFont()
 
 // 本地状态
-const localLanguage = ref('zh-CN')
+const localLanguage = ref(locale.value || 'zh-CN')
 const localTheme = ref<ThemeMode>(currentTheme.value)
 const localSansFont = ref<FontKey>(currentSans.value)
 const localMonoFont = ref<MonoFontKey>(currentMono.value)
 const localFontSize = ref<FontSizeKey>(currentSize.value)
 
 // Keep the form in sync if preferences change externally (e.g. on user switch).
+watch(locale, (val) => { if (val) localLanguage.value = val })
 watch(currentTheme, (val) => { localTheme.value = val })
 watch(currentSans, (val) => { localSansFont.value = val })
 watch(currentMono, (val) => { localMonoFont.value = val })
@@ -219,23 +226,35 @@ const isAutoCheckUpdateEnabled = computed({
 })
 
 // 初始化加载
-onMounted(() => {
+onMounted(async () => {
   // 从 localStorage 加载语言设置
   const savedLocale = localStorage.getItem('locale')
   if (savedLocale) {
-    localLanguage.value = savedLocale
-    locale.value = savedLocale
+    try {
+      localLanguage.value = await setI18nLanguage(savedLocale)
+    } catch {
+      localLanguage.value = locale.value
+    }
   } else {
     localLanguage.value = locale.value
   }
 })
 
 // 处理语言变化
-const handleLanguageChange = () => {
-  locale.value = localLanguage.value
-  localStorage.setItem('locale', localLanguage.value)
-  MessagePlugin.success(t('language.languageSaved'))
+const handleLanguageChange = async () => {
+  const requested = normalizeMainLocale(localLanguage.value)
+  try {
+    const applied = await setI18nLanguage(requested)
+    localLanguage.value = applied
+    if (applied === requested) {
+      MessagePlugin.success(t('language.languageSaved'))
     }
+  } catch (err) {
+    localLanguage.value = locale.value
+    console.error('[WeKnora] Failed to switch language:', err)
+    MessagePlugin.error(t('common.failed'))
+  }
+}
 
 // 处理主题变化
 const handleThemeChange = (val: ThemeMode) => {
@@ -245,7 +264,6 @@ const handleThemeChange = (val: ThemeMode) => {
     localTheme.value = currentTheme.value
     return
   }
-  MessagePlugin.success(t('common.success'))
 }
 
 // 处理字体变化
@@ -254,7 +272,6 @@ const handleSansFontChange = (val: FontKey) => {
     localSansFont.value = currentSans.value
     return
   }
-  MessagePlugin.success(t('common.success'))
 }
 
 const handleMonoFontChange = (val: MonoFontKey) => {
@@ -262,7 +279,6 @@ const handleMonoFontChange = (val: MonoFontKey) => {
     localMonoFont.value = currentMono.value
     return
   }
-  MessagePlugin.success(t('common.success'))
 }
 
 const handleFontSizeChange = (val: FontSizeKey) => {
@@ -270,31 +286,18 @@ const handleFontSizeChange = (val: FontSizeKey) => {
     localFontSize.value = currentSize.value
     return
   }
-  MessagePlugin.success(t('common.success'))
 }
 </script>
 
 <style lang="less" scoped>
+@import (reference) '@/components/css/settings-section.less';
+
 .general-settings {
   width: 100%;
 }
 
 .section-header {
-  margin-bottom: 32px;
-
-  h2 {
-    font-size: 20px;
-    font-weight: 600;
-    color: var(--td-text-color-primary);
-    margin: 0 0 8px 0;
-  }
-
-  .section-description {
-    font-size: 14px;
-    color: var(--td-text-color-secondary);
-    margin: 0;
-    line-height: 1.5;
-  }
+  .settings-section-header();
 }
 
 .settings-group {
@@ -304,44 +307,15 @@ const handleFontSizeChange = (val: FontSizeKey) => {
 }
 
 .setting-row {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  padding: 20px 0;
-  border-bottom: 1px solid var(--td-component-stroke);
-
-  &:last-child {
-    border-bottom: none;
-  }
+  .setting-row();
 }
 
 .setting-info {
-  flex: 1;
-  max-width: 65%;
-  padding-right: 24px;
-
-  label {
-    font-size: 15px;
-    font-weight: 500;
-    color: var(--td-text-color-primary);
-    display: block;
-    margin-bottom: 4px;
-  }
-
-  .desc {
-    font-size: 13px;
-    color: var(--td-text-color-secondary);
-    margin: 0;
-    line-height: 1.5;
-  }
+  .setting-info();
 }
 
 .setting-control {
-  flex-shrink: 0;
-  min-width: 280px;
-  display: flex;
-  justify-content: flex-end;
-  align-items: center;
+  .setting-control();
 }
 
 // When a font picker is rendered, stack the select on top of a live
@@ -360,7 +334,7 @@ const handleFontSizeChange = (val: FontSizeKey) => {
   border-radius: var(--td-radius-medium);
   background: var(--td-bg-color-container);
   color: var(--td-text-color-primary);
-  font-size: 14px;
+  font-size: var(--app-text-base);
   line-height: 1.4;
   text-align: left;
   box-sizing: border-box;

@@ -44,6 +44,18 @@ const (
 	ErrVectorStoreBindingInvalid ErrorCode = 2200
 	ErrVectorStoreUnavailable    ErrorCode = 2201
 
+	// Model lifecycle errors (2300-2399).
+	// The dedicated code lets clients render structured usage details without
+	// parsing the backwards-compatible English error message.
+	ErrModelInUse ErrorCode = 2300
+
+	// Import prerequisite errors (2400-2499).
+	// The dedicated code lets the datasource sync path distinguish permanent
+	// configuration-mismatch rejections (VLM/ASR not configured for an
+	// image/audio import) from retryable ingest failures without parsing
+	// message text. HTTP semantics are identical to a bad request.
+	ErrImportPrerequisiteMissing ErrorCode = 2400
+
 	// Add more error codes here
 )
 
@@ -71,6 +83,30 @@ func NewBadRequestError(message string) *AppError {
 	return &AppError{
 		Code:     ErrBadRequest,
 		Message:  message,
+		HTTPCode: http.StatusBadRequest,
+	}
+}
+
+// NewImportPrerequisiteError creates the typed HTTP 400 returned when an
+// import requires a model (VLM for images, ASR for audio) that the target
+// knowledge base has not configured. The message stays user-facing; the code
+// lets the datasource sync path treat the rejection as permanent instead of
+// retrying a task that cannot succeed until the operator configures a model.
+func NewImportPrerequisiteError(message string) *AppError {
+	return &AppError{
+		Code:     ErrImportPrerequisiteMissing,
+		Message:  message,
+		HTTPCode: http.StatusBadRequest,
+	}
+}
+
+// NewModelInUseError creates the typed HTTP 400 returned when active tenant
+// resources still reference a model.
+func NewModelInUseError(message string, details any) *AppError {
+	return &AppError{
+		Code:     ErrModelInUse,
+		Message:  message,
+		Details:  details,
 		HTTPCode: http.StatusBadRequest,
 	}
 }
@@ -215,7 +251,7 @@ func NewAgentMissingAllowedToolsError() *AppError {
 func NewAgentInvalidMaxIterationsError() *AppError {
 	return &AppError{
 		Code:     ErrAgentInvalidMaxIterations,
-		Message:  "最大迭代次数必须在1-20之间",
+		Message:  "最大迭代次数须为正整数，或 -1 表示不限制",
 		HTTPCode: http.StatusBadRequest,
 	}
 }

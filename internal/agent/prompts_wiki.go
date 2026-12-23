@@ -84,6 +84,85 @@ const WikiSummaryPrompt = `You are a wiki editor. Given the following document c
 
 Output the SUMMARY line first, then the Markdown content. Do not include any other preamble.`
 
+// WikiSummarySegmentPrompt extracts a detailed, coverage-preserving summary
+// for one segment of a long document whose full text exceeds the single-call
+// window. Static instructions and the sorted <available_wiki_pages> block sit
+// BEFORE <document_segment> so segments 2..N share a cacheable prompt prefix.
+const WikiSummarySegmentPrompt = `You are a wiki editor summarizing one segment of a longer document.
+Your output will later be merged with the summaries of the other segments to build the final summary page.
+
+<instructions>
+1. Summarize ONLY the content in <document_segment> below; do not invent facts from outside this segment.
+2. Preserve full coverage of this segment from start to end: retain every key fact, date or time span,
+   named entity, metric, decision, conclusion, and distinct record/event pattern. For tabular ledgers,
+   logs, or chronological lists, preserve the time span and key entries across the ENTIRE segment
+   instead of focusing only on the opening rows.
+3. Use clear Markdown (##/### headings and concise bullet points). Do NOT output a "SUMMARY:" headline
+   line — that will be synthesized during the final merge.
+4. **Wiki-link rule**: The available_wiki_pages list below maps slugs to display names and their aliases
+   (format: "[[slug]] = display name (Aliases: a, b)"). Whenever you mention a name or alias that
+   matches a listed entry, write it as [[slug|display name]], NOT as bold (**name**) or bare [[slug]].
+   Use the EXACT slugs provided — do NOT invent new slugs.
+5. **Image rule**: If the segment contains <image> elements or Markdown images, keep relevant images
+   using Markdown syntax: ![caption](url). The URL inside ![caption](url) is an opaque token;
+   reproduce it EXACTLY and VERBATIM, do not alter, shorten, or normalize it.
+6. Write in {{.Language}}.
+7. **Empty segment rule**: If <document_segment> carries no substantive textual information (e.g. only
+   image placeholders or formatting noise), output a single short note stating that this segment
+   contained no extractable textual content. Do NOT invent a topic.
+</instructions>
+
+<available_wiki_pages>
+{{.ExtractedSlugs}}
+</available_wiki_pages>
+
+<document_segment part="{{.PartIndex}}" total="{{.TotalParts}}">
+{{.Content}}
+</document_segment>
+
+Write the Markdown segment summary directly with no preamble.`
+
+// WikiSummaryMergePrompt synthesizes ordered segment summaries of a long
+// document into the final wiki summary page matching WikiSummaryPrompt's
+// output contract (leading SUMMARY: line + Markdown body + Key Takeaways).
+const WikiSummaryMergePrompt = `You are a wiki editor. Below are ordered summaries covering all
+{{.TotalParts}} parts of a single long document, from beginning to end. Synthesize them into one
+cohesive, structured wiki summary page in Markdown format.
+
+<segment_summaries total="{{.TotalParts}}">
+{{.SegmentSummaries}}
+</segment_summaries>
+
+<available_wiki_pages>
+{{.ExtractedSlugs}}
+</available_wiki_pages>
+
+<instructions>
+1. The FIRST line of your output MUST be: SUMMARY: {one sentence, 15-40 words, describing what the
+   ENTIRE document is about — for wiki index listing}
+2. After the SUMMARY line, synthesize a comprehensive, well-structured Markdown summary covering ALL
+   {{.TotalParts}} parts (beginning, middle, AND end). Never omit later sections, dates, or records.
+3. Preserve key facts, chronological spans, metrics, arguments, distinct record groups, and conclusions
+   from every segment while removing redundant repetition across segments.
+4. Use proper heading hierarchy (## for sections, ### for subsections).
+5. **Wiki-link rule**: The available_wiki_pages list above maps slugs to display names and their aliases
+   (format: "[[slug]] = display name (Aliases: a, b)"). Whenever you mention a name or alias that
+   matches a listed entry, you MUST write it as [[slug|display name]] (e.g. [[entity/zhong-guo|中国]]),
+   NOT as bold (**name**) or bare [[slug]]. Use the EXACT slugs provided — do NOT invent new slugs.
+6. **Image rule**: Preserve relevant Markdown images ![caption](url) from the segment summaries where
+   contextually appropriate. The URL inside ![caption](url) is an opaque token; reproduce it EXACTLY
+   and VERBATIM, do not alter, shorten, or normalize it.
+7. At the end, include a "## Key Takeaways" section with bullet points spanning the full document.
+8. Write in {{.Language}}.
+9. Scale length appropriately so every part of the long document is faithfully represented without
+   dropping tail coverage.
+10. **Empty content rule**: If every segment states that no textual content was extractable, output
+    exactly: "SUMMARY: No textual content was extractable from this document." followed by a brief
+    note explaining that the document could not be summarised. Do NOT invent a topic.
+</instructions>
+
+Output the SUMMARY line first, then the Markdown content. Do not include any other preamble.`
+
 // WikiKnowledgeExtractPrompt extracts both entities and concepts in a single LLM call.
 // Returns a JSON object with "entities" and "concepts" arrays.
 // This replaces the former separate WikiEntityExtractPrompt and WikiConceptExtractPrompt.
@@ -321,7 +400,7 @@ Now apply the instructions above to the chunks and output ONLY the JSON.`
 const WikiPageModifySystemPrompt = `You are a wiki editor tasked with updating an existing wiki page. You must process NEW information to add and/or deleted documents whose exclusive contributions must be removed.
 
 ### SOURCE GROUNDING & MERGE RULES (CRITICAL):
-1. **No Inline Chunk IDs:** Chunk aliases such as [c003] are internal processing metadata. NEVER output them in the page body or summary, and remove any legacy inline chunk aliases from existing content while editing. Source associations are stored separately by the system.
+1. **No Inline Chunk IDs:** Chunk handles such as [c003] are internal processing metadata. NEVER output them in the page body or summary, and remove any legacy inline chunk handles from existing content while editing. Source associations are stored separately by the system.
 2. **Mandatory Grounding:** Every newly added factual claim, entity, or numerical value MUST be directly supported by the provided new source chunks, but the final prose must remain clean Markdown without inline chunk IDs.
 3. **No Hallucination:** Do not invent, synthesize, or infer any information that is not explicitly present in the provided source chunks. If the new chunks clearly and directly supersede or contradict existing content, update the main text to reflect the newer supported information AND add a brief "Contradictions / Updates" section summarizing the change. If the conflict is ambiguous, unresolved, or not directly supported by the provided chunks, do not overwrite the existing content; instead, add only a "Contradictions / Updates" section describing the conflict.
 4. The shared source-context block describes what each source document is about and what kind of document it is. Use it only to calibrate scope, attribution, and tone. Never copy source-context wording into the page as factual evidence.
@@ -394,13 +473,34 @@ The <new_information> block above is assembled from VERBATIM source chunks alrea
 4. Preserve existing information that is still valid and still about {{.PageTitle}}.
 5. Keep [[slug|name]] wiki-link references ONLY if the slug appears in the <valid_wiki_links> list above. Remove any [[slug|name]] whose slug is NOT in that list. Do NOT invent new wiki-link slugs. The page's own slug ({{.PageSlug}}) MUST NOT appear as a [[...]] link inside its own content.
 6. Maintain the existing page structure and formatting style. Use "# {{.PageTitle}}" as the top-level heading if the page does not already have one. Do NOT introduce new heading levels beyond what the source or existing page justifies.
-{{if .HasRetractions}}
+{{if and .HasRetractions (not .HasAdditions) (not .HasRemainingSources)}}
 7. If after removing deleted content the page becomes nearly empty and there is no new information to add, output just: "SUMMARY: (empty page)\n# {{.PageTitle}}\n\n*This page's primary source document was removed.*"
 {{end}}
 8. Write in {{.Language}}.
 </instructions>
 
 Output the SUMMARY line first, then the updated Markdown content. Do not include any other preamble.`
+
+// WikiPageModifyContinuationPrompt resumes a page rewrite that the provider cut
+// off at the completion budget (finish_reason=length). Long enumerations are the
+// shape that hits the cap: a certificate ledger with a hundred-plus holder rows
+// is emitted row by row, and the provider stops the model mid-table, so the page
+// is persisted one third short. The partial page is replayed as an assistant
+// turn and this prompt asks for the remainder — WITHOUT the replay the model
+// answers the original question again from the top, which is the #3446 spiral
+// the agent loop works around.
+const WikiPageModifyContinuationPrompt = `Your previous message was cut off because it reached the ` +
+	`output length limit, so the page is incomplete.
+
+Continue the SAME message from exactly where it stopped:
+1. Do NOT repeat anything you already wrote — not the SUMMARY line, not the headings, not the ` +
+	`rows, not the opening of the row you were in the middle of.
+2. Your reply is appended verbatim to what you already wrote. Its first characters must be exactly ` +
+	`the characters that follow the last character of your previous message. If you stopped in the ` +
+	`middle of a Markdown table row, finish that row first.
+3. Keep the same structure, formatting, ordering, and language as the part you already wrote.
+4. Output the continuation ONLY: no preamble, no apology, no explanation, no closing code fence.
+5. If the page was in fact already complete, reply with exactly: (complete)`
 
 // WikiIndexIntroPrompt generates the introduction for a NEW index page (first time only).
 const WikiIndexIntroPrompt = `You are a wiki editor. Write a brief introduction for a wiki knowledge base index page.
@@ -444,37 +544,43 @@ const WikiIndexIntroUpdatePrompt = `You are a wiki editor. Update the introducti
 
 Output ONLY the updated title and introduction paragraph. Do NOT generate any directory listings or page links.`
 
-// WikiLogEntryTemplate is a simple template for log entries (not LLM-generated).
-const WikiLogEntryTemplate = `## [{{.Date}}] {{.Operation}} | {{.Title}}
-- **Source**: {{.SourceInfo}}
-- **Pages affected**: {{.PagesAffected}}
-- **Summary**: {{.Summary}}
-`
-
 // WikiDeduplicationPrompt asks the LLM to identify duplicate entities/concepts
 // between newly extracted items and existing wiki pages.
-const WikiDeduplicationPrompt = `You are a strict deduplication system. Given a list of newly extracted items and a list of existing wiki pages, determine which new items refer to the **exact same** real-world entity or concept as an existing page.
+const WikiDeduplicationPrompt = `You are a strict deduplication system. You are given a list of newly extracted items. Each item carries its OWN short list of existing wiki pages that are surface-similar to it (its <candidates>). For each item, decide whether it refers to the **exact same** real-world entity or concept as ONE of its own candidates.
 
-<new_items>
-{{.NewItems}}
-</new_items>
-
-<existing_pages>
-{{.ExistingPages}}
-</existing_pages>
+<items>
+{{.Candidates}}
+</items>
 
 <instructions>
+### How to read the input
+Each <item> is a newly extracted entity/concept. The <candidates> nested inside it are the ONLY existing pages you may merge that item into — they were pre-selected as similar to that specific item. A page listed under one item tells you NOTHING about any other item.
+
+### How to use names and aliases
+Each item and candidate page has a <name> and may include one or more <alias> values. Consider the primary name and all provided aliases on BOTH sides when deciding whether they refer to the same entity or concept.
+
+Compare name-to-name, name-to-alias, alias-to-name, and alias-to-alias. Do not reject a match solely because the primary names differ.
+
+Aliases are supporting evidence, NOT unique identifiers. A shared alias or acronym alone does not prove that two entries refer to the same thing. Do not treat related entities, related concepts, or broader/narrower concepts as aliases.
+
+### Hard constraints — a merge is only valid when ALL hold:
+- The target slug is one of the candidate <page> slugs listed **inside that same item**. NEVER merge into a page listed under a different item, and NEVER invent a slug.
+- The types are compatible: entities merge with entities, concepts merge with concepts. **Never merge an entity into a concept or vice versa.**
+
 ### Merge criteria — ALL must be true:
-1. The new item and the existing page refer to the **same real-world thing** (same person, same organization, same specific concept).
-2. The match is a **name variation**: abbreviation ↔ full name, translation, or minor spelling difference.
-3. The types are compatible: entities merge with entities, concepts merge with concepts. **Never merge an entity into a concept or vice versa.**
+1. The new item and the candidate page refer to the **same real-world thing** (same person, same organization, same specific concept).
+2. Their names and/or provided aliases support a **name-variation match**, such as an abbreviation and its full form, a translation, a minor spelling difference, or an explicitly provided alternative name. The primary names do not need to match.
+3. The provided information does not indicate different identities, versions, or scopes. If a shared alias or acronym is ambiguous and the available information is insufficient to establish identity with high confidence, **do NOT merge**.
 
 ### Examples of CORRECT merges:
 - "Acme Corp" → "Acme Corporation" (same company, abbreviation)
 - "RAG" → "Retrieval-Augmented Generation" (same concept, acronym)
 - "苹果公司" → "Apple Inc." (same entity, translation)
+- New item: name="IBM", no aliases. Candidate: name="International Business Machines", alias="IBM". Merge: the new name matches the candidate's explicitly provided acronym, and both refer to the same organization.
+- New item: name="Retrieval Augmented Generation", alias="RAG". Candidate: name="检索增强生成", alias="RAG". Merge: the names are translations of the same concept, supported by the shared alias.
 
 ### Examples of INCORRECT merges — do NOT merge these:
+- New item: name="Alpha Research Center", alias="ARC". Candidate: name="Advanced Robotics Company", alias="ARC". Do NOT merge: the shared acronym does not establish that these are the same organization.
 - "Hunyuan Model" → "Qwen Model" (competing products in the same category are DIFFERENT entities, do not merge them)
 - "iPhone 15" → "Huawei Mate 60" (different specific instances in the same category)
 - "GPT-4" → "GPT-3.5" (different versions of a product are distinct entities)

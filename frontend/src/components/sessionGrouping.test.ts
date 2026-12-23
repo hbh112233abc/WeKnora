@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
+import process from 'node:process'
 import test from 'node:test'
 
 import {
+  API_EXTERNAL_USER_SESSION_OWNER_PREFIX,
   EMBED_SESSION_MARKER_PREFIX,
   classifyDateBucket,
   configuredPlatforms,
@@ -34,6 +36,10 @@ test('resolveSessionOrigin distinguishes web, IM, and embed sessions', () => {
   )
   assert.deepEqual(
     resolveSessionOrigin({ id: '4', user_id: 'api_tenant_key:1:10' }),
+    { kind: 'api' },
+  )
+  assert.deepEqual(
+    resolveSessionOrigin({ id: '5', user_id: `${API_EXTERNAL_USER_SESSION_OWNER_PREFIX}1:alice` }),
     { kind: 'api' },
   )
 })
@@ -95,6 +101,21 @@ test('groupSessions date mode keeps pinned sessions in their own bucket', () => 
 
 test('classifyDateBucket buckets recent sessions as today', () => {
   assert.equal(classifyDateBucket(new Date().toISOString()), 'today')
+})
+
+test('groups a chat from the fall-back day as yesterday', (t) => {
+  const previousTZ = process.env.TZ
+  process.env.TZ = 'America/New_York'
+  t.after(() => {
+    if (previousTZ === undefined) delete process.env.TZ
+    else process.env.TZ = previousTZ
+  })
+  t.mock.timers.enable({
+    apis: ['Date'],
+    now: new Date('2026-11-02T12:00:00-05:00'),
+  })
+  const bucket = classifyDateBucket('2026-11-01T12:00:00-05:00')
+  assert.equal(bucket, 'yesterday')
 })
 
 test('shouldShowSessionSourceBadge is off when channels use separate folders', () => {

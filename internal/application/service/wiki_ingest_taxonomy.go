@@ -63,6 +63,9 @@ func (s *wikiIngestService) planBatchTaxonomy(
 
 	result := make(map[string][]string, len(items))
 	for start := 0; start < len(items); start += wikiTaxonomyPlanChunkSize {
+		if ctx.Err() != nil {
+			break
+		}
 		end := start + wikiTaxonomyPlanChunkSize
 		if end > len(items) {
 			end = len(items)
@@ -177,7 +180,9 @@ func (s *wikiIngestService) selectRelevantFolders(
 		return capFolders(pool, wikiTaxonomyPromptMaxPaths)
 	}
 
-	embedder, err := s.modelService.GetEmbeddingModel(ctx, kb.EmbeddingModelID)
+	embedder, err := getEmbeddingModelForTenant(
+		ctx, s.modelService, kb.EmbeddingModelID, kb.TenantID,
+	)
 	if err != nil {
 		logger.Warnf(ctx, "wiki ingest: taxonomy plan embed model unavailable, feeding all folders: %v", err)
 		return capFolders(pool, wikiTaxonomyPromptMaxPaths)
@@ -192,12 +197,17 @@ func (s *wikiIngestService) selectRelevantFolders(
 		itemTexts[i] = strings.TrimSpace(it.title + " " + previewText(it.about, 120))
 	}
 
-	folderVecs, err := embedder.BatchEmbed(ctx, folderTexts)
+	// Through the pool, not straight at the provider: BatchEmbedWithPool is
+	// what splits the inputs by BATCH_EMBED_SIZE. Calling BatchEmbed directly
+	// put every folder (or item) into one request, which a provider with a
+	// per-request input-count limit rejects however low that setting is
+	// (#3390).
+	folderVecs, err := embedder.BatchEmbedWithPool(ctx, embedder, folderTexts)
 	if err != nil {
 		logger.Warnf(ctx, "wiki ingest: taxonomy plan folder embed failed, feeding all folders: %v", err)
 		return capFolders(pool, wikiTaxonomyPromptMaxPaths)
 	}
-	itemVecs, err := embedder.BatchEmbed(ctx, itemTexts)
+	itemVecs, err := embedder.BatchEmbedWithPool(ctx, embedder, itemTexts)
 	if err != nil {
 		logger.Warnf(ctx, "wiki ingest: taxonomy plan item embed failed, feeding all folders: %v", err)
 		return capFolders(pool, wikiTaxonomyPromptMaxPaths)

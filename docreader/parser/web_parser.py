@@ -4,7 +4,8 @@ import re
 from dataclasses import dataclass
 from typing import Optional
 
-from lxml.etree import XPath
+import lxml.html
+from lxml.etree import ParserError, XPath
 from playwright.async_api import Page, async_playwright
 from trafilatura import extract, utils, xpaths
 
@@ -15,8 +16,18 @@ from docreader.parser.chain_parser import PipelineParser
 from docreader.parser.markdown_parser import MarkdownParser
 from docreader.utils import endecode
 from docreader.utils.ssrf import is_ssrf_safe_url
+from docreader.utils.ssrf_proxy import SSRFProxy
 
 logger = logging.getLogger(__name__)
+
+
+class WebParseError(RuntimeError):
+    """Raised when a URL cannot be scraped or has no extractable content.
+
+    This must propagate as a parse failure. Returning the error string as
+    document body would index it as knowledge.
+    """
+
 
 _GOTO_TIMEOUT_MS = 30_000
 _NETWORK_IDLE_TIMEOUT_MS = 10_000
@@ -51,11 +62,62 @@ except (AttributeError, ImportError) as e:
     )
 
 
+# Block-level tags that keep a WeChat ``<section>`` from being a plain
+# paragraph. WeChat's editor wraps every paragraph in ``<section>`` (with
+# ``<span leaf>`` children) instead of ``<p>``; trafilatura does not treat
+# those sections as text blocks, finds no paragraphs inside ``#js_content``
+# and falls back to "wild" text recovery, which on the rendered page picks
+# up popup/dialog strings (e.g. "微信扫一扫 关注该公众号") instead of the
+# article. See Tencent/WeKnora#4513.
+_WECHAT_BLOCK_TAGS = frozenset(
+    {
+        "section", "div", "p", "h1", "h2", "h3", "h4", "h5", "h6",
+        "ul", "ol", "li", "table", "blockquote", "pre", "figure",
+    }
+)
+_WECHAT_CONTENT_XPATH = (
+    '//*[@id="js_content" or contains(concat(" ", normalize-space(@class), " "),'
+    ' " rich_media_content ")]'
+)
+
+
+def normalize_wechat_article_html(html: str) -> str:
+    """Turn leaf ``<section>`` blocks of a WeChat article body into ``<p>``.
+
+    Only touches pages that contain a WeChat article container; any other
+    HTML (or HTML that fails to parse) is returned unchanged.
+    """
+    if "js_content" not in html and "rich_media_content" not in html:
+        return html
+    try:
+        tree = lxml.html.fromstring(html)
+    except (ParserError, ValueError):
+        return html
+    containers = tree.xpath(_WECHAT_CONTENT_XPATH)
+    if not containers:
+        return html
+    changed = False
+    for container in containers:
+        for section in container.iter("section"):
+            if any(
+                isinstance(child.tag, str) and child.tag in _WECHAT_BLOCK_TAGS
+                for child in section.iterdescendants()
+            ):
+                continue
+            section.tag = "p"
+            changed = True
+    if not changed:
+        return html
+    return lxml.html.tostring(tree, encoding="unicode")
+
+
 @dataclass(frozen=True)
 class _ScrapeResult:
     html: str
     visible_text: str
     page_title: str
+    error: str = ""
+    http_status: int | None = None
 
 
 def extract_markdown_from_html(html: str) -> Optional[str]:
@@ -63,7 +125,7 @@ def extract_markdown_from_html(html: str) -> Optional[str]:
     if not html or not html.strip():
         return None
     md_text = extract(
-        html,
+        normalize_wechat_article_html(html),
         output_format="markdown",
         with_metadata=True,
         include_images=True,
@@ -124,7 +186,7 @@ async def read_visible_text(page: Page) -> str:
 
 
 async def install_ssrf_route_guard(page: Page) -> None:
-    """Block navigation/subresource requests to SSRF-restricted targets (incl. redirects)."""
+    """Reject initial URLs early; SSRFProxy enforces every actual connection."""
 
     async def handle_route(route) -> None:
         safe, reason = is_ssrf_safe_url(route.request.url)
@@ -167,37 +229,55 @@ class StdWebParser(BaseParser):
             url: The URL of the web page to scrape
 
         Returns:
-            HTML, visible text, and document title; empty fields on hard failure
+            HTML, visible text, and document title. On hard failure the
+            content fields are empty and ``error`` explains why.
         """
         logger.info(f"Starting web page scraping for URL: {url}")
-        empty = _ScrapeResult(html="", visible_text="", page_title="")
         safe, reason = is_ssrf_safe_url(url)
         if not safe:
             logger.error("URL blocked by SSRF guard before navigation: %s", reason)
-            return empty
+            return _ScrapeResult(
+                html="", visible_text="", page_title="",
+                error=(
+                    f"URL blocked by SSRF guard: {reason}. "
+                    "DocReader uses its own SSRF_WHITELIST and SSRF_WHITELIST_EXTRA "
+                    "environment variables. The app's ssrf.whitelist setting applies only to the app."
+                ),
+            )
         try:
-            async with async_playwright() as p:
-                kwargs = {}
-                # Configure proxy if available
-                if self.proxy:
-                    kwargs["proxy"] = {"server": self.proxy}
+            async with SSRFProxy(self.proxy) as proxy, async_playwright() as p:
+                kwargs = {"proxy": {"server": proxy.url, "bypass": ""}}
                 logger.info("Launching WebKit browser")
                 browser = await p.webkit.launch(**kwargs)
-                page = await browser.new_page()
+                page = await browser.new_page(service_workers="block")
                 await install_ssrf_route_guard(page)
 
                 logger.info(f"Navigating to URL: {url}")
                 try:
-                    await page.goto(
+                    response = await page.goto(
                         url,
                         timeout=_GOTO_TIMEOUT_MS,
                         wait_until="domcontentloaded",
                     )
+                    # Playwright does not raise for HTTP error responses.  Do
+                    # not turn the server's error page into indexable knowledge.
+                    # goto returns the final response after HTTP redirects.
+                    if response is not None and response.status >= 400:
+                        status = response.status
+                        logger.warning("URL navigation returned HTTP %d", status)
+                        await browser.close()
+                        return _ScrapeResult(
+                            html="", visible_text="", page_title="",
+                            http_status=status,
+                        )
                     logger.info("Initial page load complete")
                 except Exception as e:
                     logger.error(f"Error navigating to URL: {str(e)}")
                     await browser.close()
-                    return empty
+                    return _ScrapeResult(
+                        html="", visible_text="", page_title="",
+                        error=f"navigation failed: {e}",
+                    )
 
                 await wait_for_rendered_content(page)
 
@@ -223,7 +303,10 @@ class StdWebParser(BaseParser):
 
         except Exception as e:
             logger.error(f"Failed to scrape web page: {str(e)}")
-            return empty
+            return _ScrapeResult(
+                html="", visible_text="", page_title="",
+                error=f"scrape failed: {e}",
+            )
 
     def parse_into_text(self, content: bytes) -> Document:
         """Parse web page content into a Document object.
@@ -233,14 +316,25 @@ class StdWebParser(BaseParser):
 
         Returns:
             Document object containing the parsed markdown content
+
+        Raises:
+            WebParseError: If scraping fails or the page has no extractable
+                content. Callers must surface this as a parse failure rather
+                than indexing the error string as document body.
         """
         url = endecode.decode_bytes(content)
 
         logger.info(f"Scraping web page: {url}")
         scrape_result = asyncio.run(self.scrape(url))
-        if not scrape_result.html and not scrape_result.visible_text:
-            logger.error("Failed to scrape web page (no HTML or visible text)")
-            return Document(content=f"Error parsing web page: {url}")
+        if scrape_result.http_status is not None:
+            # Only disclose the status, never the response body or URL.
+            raise WebParseError(f"Web page returned HTTP {scrape_result.http_status}")
+        if scrape_result.error or (
+            not scrape_result.html and not scrape_result.visible_text
+        ):
+            detail = scrape_result.error or "no HTML or visible text"
+            logger.error("Failed to scrape web page %s: %s", url, detail)
+            raise WebParseError(f"Failed to scrape web page: {url} ({detail})")
 
         md_text = extract_markdown_from_html(scrape_result.html)
         if not md_text:
@@ -255,8 +349,8 @@ class StdWebParser(BaseParser):
                 )
 
         if not md_text:
-            logger.error("Failed to parse web page")
-            return Document(content=f"Error parsing web page: {url}")
+            logger.error("Failed to parse web page: %s", url)
+            raise WebParseError(f"Failed to parse web page: {url}")
 
         metadata = {}
         title_match = re.search(r"^title:\s*(.+)", md_text, re.MULTILINE)

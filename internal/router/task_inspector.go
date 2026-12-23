@@ -1,6 +1,7 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -30,6 +31,7 @@ func NewAsynqInspector(redisClient *redis.Client) *asynq.Inspector {
 type asynqTaskInspector struct {
 	inspector *asynq.Inspector
 	redis     redis.UniversalClient
+	cleanup   knowledgeCleanupQueue
 }
 
 // NewAsynqTaskInspector returns a TaskInspector wrapping the given
@@ -47,10 +49,15 @@ func NewAsynqTaskInspector(inspector *asynq.Inspector, redisClient *redis.Client
 // so a single struct covers Document / ImageMultimodal / PostProcess /
 // Question / Summary / Extract / Manual.
 type knowledgeIDProbe struct {
+	Refresh     bool   `json:"refresh,omitempty"`
+	TenantID    uint64 `json:"tenant_id,omitempty"`
+	Attempt     int    `json:"attempt,omitempty"`
 	KnowledgeID string `json:"knowledge_id,omitempty"`
 }
 
 type runtimeTaskPayloadProbe struct {
+	Attempt         int      `json:"attempt,omitempty"`
+	Refresh         bool     `json:"refresh,omitempty"`
 	TenantID        uint64   `json:"tenant_id,omitempty"`
 	KnowledgeBaseID string   `json:"knowledge_base_id,omitempty"`
 	KBID            string   `json:"kb_id,omitempty"`
@@ -123,6 +130,21 @@ func (a *asynqTaskInspector) CancelTasksForKnowledge(
 	return deleted, cancelled, nil
 }
 
+// CancelTasksBeforeAttempt never removes work queued by a concurrent
+// reparse. Missing attempts are pre-upgrade deliveries.
+func (a *asynqTaskInspector) CancelTasksBeforeAttempt(ctx context.Context, id string, attempt int) {
+	if a == nil || a.inspector == nil || id == "" || attempt <= 0 {
+		return
+	}
+	a.cancelMatchingTasks(ctx, func(taskType string, payload []byte) bool {
+		if _, ok := taskTypesForKnowledgeCancel[taskType]; !ok {
+			return false
+		}
+		var p knowledgeIDProbe
+		return json.Unmarshal(payload, &p) == nil && p.KnowledgeID == id && p.Attempt < attempt
+	})
+}
+
 // CancelTasksForKnowledgeBase removes tasks that still reference a knowledge
 // base (or one of its knowledges) after the knowledge base has been deleted.
 // The kb:delete task is deliberately excluded because it performs the durable
@@ -159,11 +181,34 @@ func (a *asynqTaskInspector) CancelTasksForKnowledgeBase(
 	return deleted, cancelled, nil
 }
 
+// matchesKnowledgeListDelete identifies a knowledge:list_delete task whose
+// batch payload covers knowledgeID. Delete tasks carry knowledge_ids (plural)
+// and are deliberately outside taskTypesForKnowledgeCancel, so they need
+// their own matcher for the housekeeping delete sweep's liveness probe.
+func matchesKnowledgeListDelete(taskType string, payload []byte, knowledgeID string) bool {
+	if taskType != types.TypeKnowledgeListDelete {
+		return false
+	}
+	var probe struct {
+		KnowledgeIDs []string `json:"knowledge_ids"`
+	}
+	if err := json.Unmarshal(payload, &probe); err != nil {
+		return false
+	}
+	for _, id := range probe.KnowledgeIDs {
+		if id == knowledgeID {
+			return true
+		}
+	}
+	return false
+}
+
 // HasQueuedTasksForKnowledge reports whether any pending / scheduled /
 // retry / active task referencing knowledgeID still lives in the queue.
-// Read-only counterpart of CancelTasksForKnowledge — the housekeeping
-// sweep uses it to avoid flagging a backlogged-but-not-orphaned row as
-// failed. Short-circuits on the first match and never deletes anything.
+// Read-only counterpart of CancelTasksForKnowledge. Short-circuits on the
+// first match and never deletes anything, but each call pages through the
+// queues from the start: to check many documents (e.g. the housekeeping
+// sweep), use QueuedKnowledgeIDs instead.
 func (a *asynqTaskInspector) HasQueuedTasksForKnowledge(
 	ctx context.Context, knowledgeID string,
 ) (bool, error) {
@@ -172,6 +217,64 @@ func (a *asynqTaskInspector) HasQueuedTasksForKnowledge(
 	}
 	matcher := func(taskType string, payload []byte) bool {
 		return matchesKnowledge(taskType, payload, knowledgeID)
+	}
+	for _, queue := range queuesScanned {
+		for _, state := range a.cancellableTaskStates() {
+			if a.queueStateHasMatch(ctx, queue, state.name, state.list, matcher) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// QueuedKnowledgeIDs scans every cancellable state of every queue once and
+// collects the knowledge IDs its tasks reference.
+func (a *asynqTaskInspector) QueuedKnowledgeIDs(_ context.Context) (map[string]struct{}, error) {
+	out := make(map[string]struct{})
+	if a == nil || a.inspector == nil {
+		return out, nil
+	}
+	for _, queue := range queuesScanned {
+		for _, state := range a.cancellableTaskStates() {
+			for page := 1; ; page++ {
+				tasks, err := state.list(queue, asynq.PageSize(listPageSize), asynq.Page(page))
+				if err != nil {
+					if isAsynqQueueNotFound(err) {
+						break
+					}
+					return nil, fmt.Errorf("list %s tasks in queue %s: %w", state.name, queue, err)
+				}
+				for _, task := range tasks {
+					if _, ok := taskTypesForKnowledgeCancel[task.Type]; !ok {
+						continue
+					}
+					var probe knowledgeIDProbe
+					if json.Unmarshal(task.Payload, &probe) == nil && probe.KnowledgeID != "" {
+						out[probe.KnowledgeID] = struct{}{}
+					}
+				}
+				if len(tasks) < listPageSize {
+					break
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+// HasQueuedDeleteTasksForKnowledge is the delete-task counterpart of
+// HasQueuedTasksForKnowledge: it matches knowledge:list_delete batch
+// payloads that still cover the knowledge ID. The housekeeping delete
+// sweep uses it to protect backlogged-but-alive deletes from recovery.
+func (a *asynqTaskInspector) HasQueuedDeleteTasksForKnowledge(
+	ctx context.Context, knowledgeID string,
+) (bool, error) {
+	if a == nil || a.inspector == nil || knowledgeID == "" {
+		return false, nil
+	}
+	matcher := func(taskType string, payload []byte) bool {
+		return matchesKnowledgeListDelete(taskType, payload, knowledgeID)
 	}
 	for _, queue := range queuesScanned {
 		for _, state := range a.cancellableTaskStates() {
@@ -285,7 +388,7 @@ func runtimePayloadTime(value int64) *time.Time {
 func runtimeTaskActions(info types.RuntimeTaskInfo) []types.RuntimeTaskAction {
 	actions := make([]types.RuntimeTaskAction, 0, 3)
 	if _, cancellable := taskTypesForKnowledgeCancel[info.Type]; cancellable &&
-		info.TenantID > 0 && info.KnowledgeID != "" {
+		info.TenantID > 0 && info.KnowledgeID != "" && !info.SummaryRefresh {
 		switch info.State {
 		case types.RuntimeTaskPending, types.RuntimeTaskActive,
 			types.RuntimeTaskScheduled, types.RuntimeTaskRetry:
@@ -317,6 +420,8 @@ func projectRuntimeTask(task *asynq.TaskInfo, worker runtimeWorkerMetadata) (typ
 		enqueuedAt = probe.CreatedAt
 	}
 	info := types.RuntimeTaskInfo{
+		ParseAttempt:    probe.Attempt,
+		SummaryRefresh:  task.Type == types.TypeSummaryGeneration && probe.Refresh,
 		ID:              task.ID,
 		Queue:           task.Queue,
 		Type:            task.Type,
@@ -679,7 +784,36 @@ func (a *asynqTaskInspector) ForceDeleteRuntimeTask(ctx context.Context, queue, 
 	if a == nil || a.inspector == nil {
 		return false, nil
 	}
-	return true, a.inspector.DeleteTask(queue, taskID)
+	// The active worker may transition to retry or archive after the signal.
+	// Wait only for the selected record and never follow a reused task ID.
+	selected, err := a.inspector.GetTaskInfo(queue, taskID)
+	if err != nil {
+		return true, err
+	}
+	if selected.State != asynq.TaskStateActive {
+		return true, a.inspector.DeleteTask(queue, taskID)
+	}
+	wait, cancel := context.WithTimeout(ctx, activeCancellationSettleTimeout)
+	defer cancel()
+	ticker := time.NewTicker(activeCancellationPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-wait.Done():
+			return true, wait.Err()
+		case <-ticker.C:
+			info, err := a.inspector.GetTaskInfo(queue, taskID)
+			if err != nil {
+				return true, err
+			}
+			if info.Type != selected.Type || !bytes.Equal(info.Payload, selected.Payload) {
+				return true, errors.New("selected orphan task changed")
+			}
+			if info.State != asynq.TaskStateActive {
+				return true, a.inspector.DeleteTask(queue, taskID)
+			}
+		}
+	}
 }
 
 // PurgeArchivedRuntimeTasks clears the whole archived (dead-letter) set for one
@@ -746,7 +880,6 @@ func (a *asynqTaskInspector) cancellableTaskStates() []cancellableTaskState {
 // Archived tasks are deliberately retained as operator-visible history.
 func (a *asynqTaskInspector) cancelMatchingTasks(ctx context.Context, matcher taskMatcher) (int, int) {
 	deleted := 0
-	cancelled := 0
 
 	// Drain queued states first. Active cancellation is asynchronous: when a
 	// handler returns context.Canceled, asynq normally moves it to retry, so a
@@ -763,26 +896,9 @@ func (a *asynqTaskInspector) cancelMatchingTasks(ctx context.Context, matcher ta
 		}
 	}
 
-	// Snapshot all matching active IDs before publishing cancellation. If we
-	// mutate the active set while paging, exited workers shift later pages and
-	// can make us skip an entire page.
-	activeTasks := make([]queueTask, 0)
-	for _, queue := range queuesScanned {
-		for _, state := range a.cancellableTaskStates() {
-			if !state.active {
-				continue
-			}
-			for _, task := range a.snapshotQueueStateMatches(ctx, queue, state, matcher) {
-				if err := a.inspector.CancelProcessing(task.ID); err != nil {
-					logger.Warnf(ctx, "[TaskInspector] cancel active type=%s id=%s: %v", task.Type, task.ID, err)
-					continue
-				}
-				cancelled++
-				activeTasks = append(activeTasks, queueTask{queue: queue, id: task.ID})
-			}
-		}
-	}
-	deleted += a.deleteCancelledTransitions(ctx, activeTasks)
+	activeTasks := a.signalActive(ctx, matcher)
+	cancelled := len(activeTasks)
+	deleted += a.deleteCancelledTransitions(ctx, activeTasks, matcher)
 
 	// Catch tasks that entered pending/scheduled/retry while cancellation was
 	// settling, plus downstream work emitted immediately before a handler saw
@@ -799,6 +915,28 @@ func (a *asynqTaskInspector) cancelMatchingTasks(ctx context.Context, matcher ta
 		}
 	}
 	return deleted, cancelled
+}
+
+func (a *asynqTaskInspector) signalActive(ctx context.Context, matcher taskMatcher) []queueTask {
+	// Snapshot all matching active IDs before publishing cancellation. If we
+	// mutate the active set while paging, exited workers shift later pages and
+	// can make us skip an entire page.
+	activeTasks := make([]queueTask, 0)
+	for _, queue := range queuesScanned {
+		for _, state := range a.cancellableTaskStates() {
+			if !state.active {
+				continue
+			}
+			for _, task := range a.snapshotQueueStateMatches(ctx, queue, state, matcher) {
+				if err := a.inspector.CancelProcessing(task.ID); err != nil {
+					logger.Warnf(ctx, "[TaskInspector] cancel active type=%s id=%s: %v", task.Type, task.ID, err)
+					continue
+				}
+				activeTasks = append(activeTasks, queueTask{queue: queue, id: task.ID})
+			}
+		}
+	}
+	return activeTasks
 }
 
 type queueTask struct {
@@ -841,7 +979,9 @@ func (a *asynqTaskInspector) snapshotQueueStateMatches(
 // leave active state. A normal context.Canceled result is retried by asynq;
 // delete that transitioned record before it can become an orphan. Archived
 // and completed tasks remain operator-visible history.
-func (a *asynqTaskInspector) deleteCancelledTransitions(ctx context.Context, tasks []queueTask) int {
+func (a *asynqTaskInspector) deleteCancelledTransitions(
+	ctx context.Context, tasks []queueTask, match taskMatcher,
+) int {
 	if len(tasks) == 0 {
 		return 0
 	}
@@ -861,6 +1001,10 @@ func (a *asynqTaskInspector) deleteCancelledTransitions(ctx context.Context, tas
 			if err != nil {
 				logger.Warnf(ctx, "[TaskInspector] inspect cancelled task queue=%s id=%s: %v", ref.queue, ref.id, err)
 				next = append(next, ref)
+				continue
+			}
+			// A task ID can be reused after its previous delivery exits.
+			if !match(info.Type, info.Payload) {
 				continue
 			}
 			switch info.State {
@@ -1076,6 +1220,20 @@ func (noopTaskInspector) CancelTasksForKnowledge(
 // executors never enqueue, so there is no backlog to protect against and
 // the housekeeping sweep's span/updated_at checks stay authoritative.
 func (noopTaskInspector) HasQueuedTasksForKnowledge(
+	ctx context.Context, knowledgeID string,
+) (bool, error) {
+	return false, nil
+}
+
+// QueuedKnowledgeIDs is empty in Lite mode: inline executors never queue.
+func (noopTaskInspector) QueuedKnowledgeIDs(context.Context) (map[string]struct{}, error) {
+	return map[string]struct{}{}, nil
+}
+
+// HasQueuedDeleteTasksForKnowledge always reports false in Lite mode:
+// deletes also run inline there, so a stale "deleting" row genuinely has
+// no task left and the delete sweep may recover it.
+func (noopTaskInspector) HasQueuedDeleteTasksForKnowledge(
 	ctx context.Context, knowledgeID string,
 ) (bool, error) {
 	return false, nil

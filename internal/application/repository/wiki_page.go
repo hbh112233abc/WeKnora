@@ -5,16 +5,24 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
+	"sort"
 	"strings"
 	"time"
+	"unicode"
 
+	"github.com/Tencent/WeKnora/internal/database/dialect"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // ErrWikiPageNotFound is returned when a wiki page is not found
 var ErrWikiPageNotFound = errors.New("wiki page not found")
+
+// ErrWikiIssueNotFound means no issue with that ID belongs to the knowledge base.
+var ErrWikiIssueNotFound = errors.New("wiki issue not found")
 
 // ErrWikiPageConflict is returned when an optimistic lock conflict is detected
 var ErrWikiPageConflict = errors.New("wiki page version conflict")
@@ -30,48 +38,358 @@ func NewWikiPageRepository(db *gorm.DB) interfaces.WikiPageRepository {
 }
 
 func (r *wikiPageRepository) wikiCategoryRankOrder() string {
-	if r.db != nil && r.db.Dialector != nil && r.db.Dialector.Name() == "sqlite" {
+	if dialect.IsSQLite(r.db) {
 		return "CASE WHEN COALESCE(json_array_length(category_path), 0) > 0 THEN 0 ELSE 1 END ASC"
 	}
 	return "CASE WHEN COALESCE(jsonb_array_length(category_path), 0) > 0 THEN 0 ELSE 1 END ASC"
 }
 
-func (r *wikiPageRepository) wikiEmptyInLinksPredicate() string {
-	if r.db != nil && r.db.Dialector != nil && r.db.Dialector.Name() == "sqlite" {
-		return "(in_links IS NULL OR json_array_length(in_links) = 0)"
+// wikiPageListSortColumn maps a caller-supplied sort_by to a quoted identifier.
+// Each Name is a string literal so user input never enters the ORDER BY text
+// (GORM quotes the column; direction is clause.OrderByColumn.Desc, not sprintf).
+func wikiPageListSortColumn(sortBy string) clause.Column {
+	switch sortBy {
+	case "title":
+		return clause.Column{Name: "title"}
+	case "created_at":
+		return clause.Column{Name: "created_at"}
+	case "updated_at":
+		return clause.Column{Name: "updated_at"}
+	case "page_type":
+		return clause.Column{Name: "page_type"}
+	case "wiki_path":
+		return clause.Column{Name: "wiki_path"}
+	case "sort_order":
+		return clause.Column{Name: "sort_order"}
+	case "depth":
+		return clause.Column{Name: "depth"}
+	default:
+		return clause.Column{Name: "updated_at"}
 	}
-	return "(in_links IS NULL OR in_links = '[]'::JSONB)"
 }
 
-// Create inserts a new wiki page record
+func (r *wikiPageRepository) applyWikiPageListOrder(query *gorm.DB, sortBy, sortOrder string) *gorm.DB {
+	col := wikiPageListSortColumn(sortBy)
+	desc := sortOrder != "asc"
+	if col.Name == "wiki_path" {
+		return query.Order(r.wikiCategoryRankOrder()).
+			Order(clause.OrderByColumn{Column: col, Desc: desc}).
+			Order(clause.OrderByColumn{Column: clause.Column{Name: "sort_order"}}).
+			Order(clause.OrderByColumn{Column: clause.Column{Name: "title"}})
+	}
+	return query.Order(clause.OrderByColumn{Column: col, Desc: desc})
+}
+
+func (r *wikiPageRepository) wikiEmptyInLinksPredicate() string {
+	if dialect.IsSQLite(r.db) {
+		return "(in_links IS NULL OR json_array_length(in_links) = 0)"
+	}
+	// in_links is a json column (gorm:"type:json") and PostgreSQL defines no
+	// equality operator for json — only for jsonb. Comparing the column against
+	// '[]'::JSONB therefore fails the query with SQLSTATE 42883, so cast the
+	// column. jsonb equality also ignores the whitespace an older or
+	// hand-written row may carry.
+	return "(in_links IS NULL OR in_links::jsonb IN ('[]'::JSONB, 'null'::JSONB))"
+}
+
+func normalizeWikiPageTimes(page *types.WikiPage) {
+	if page == nil {
+		return
+	}
+	page.CreatedAt = normalizeTimeUTC(page.CreatedAt)
+	page.UpdatedAt = normalizeTimeUTC(page.UpdatedAt)
+}
+
+// Create inserts a page only while its knowledge base is active.
 func (r *wikiPageRepository) Create(ctx context.Context, page *types.WikiPage) error {
-	return r.db.WithContext(ctx).Create(page).Error
+	normalizeWikiPageTimes(page)
+	if types.WikiPageProgressCommitFromContext(ctx) != nil {
+		return r.withWikiPageProgressWrite(ctx, page, true, func(tx *gorm.DB) error {
+			return tx.Create(page).Error
+		})
+	}
+	originalSnapshot := page.ProgressSnapshot
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Keep the mainline KB guard and snapshot refresh in the same create transaction.
+		// Progress writes already lock and validate their owners before writing receipts.
+		if err := assertWikiKnowledgeBaseActive(tx, page); err != nil {
+			return err
+		}
+		if err := tx.Create(page).Error; err != nil {
+			return err
+		}
+		if page.ContributionVersion > 0 {
+			// Renaming creates a new page ID. Copy only from the verified
+			// old incarnation, never from display fields sent by clients.
+			source, ok := types.WikiPageWriteSnapshotFromContext(ctx)
+			if !ok || source.ID == page.ID || source.TenantID != page.TenantID ||
+				source.KnowledgeBaseID != page.KnowledgeBaseID ||
+				source.ContributionVersion != page.ContributionVersion {
+				return ErrWikiPageConflict
+			}
+			if err := checkWikiPageWriteSnapshot(tx, source); err != nil {
+				return err
+			}
+			if err := tx.Exec("INSERT INTO wiki_page_contributions (page_id,knowledge_id,content,chunk_refs) "+
+				"SELECT ?,knowledge_id,content,chunk_refs FROM wiki_page_contributions WHERE page_id=?",
+				page.ID, source.ID).Error; err != nil {
+				return err
+			}
+		}
+		return refreshWikiPageProgressSnapshot(tx, page)
+	})
+	if err != nil {
+		page.ProgressSnapshot = originalSnapshot
+	}
+	return err
+}
+
+// GetOrCreate inserts page, or returns the live page that already owns
+// (knowledge_base_id, slug) when a concurrent writer won the race.
+//
+// Batch ingest resolves "does this slug exist" from a snapshot taken
+// before the reduce phase, so two batches — or a retry overlapping a new
+// batch — can both decide the slug is missing and then collide on the
+// unique index idx_wiki_pages_kb_slug. A bare insert turns that race
+// into a permanent REDUCE_FAILED: every retry replays the same losing
+// insert and the document never leaves finalizing. Catching the
+// unique-key violation and returning the winner's row instead lets the
+// caller apply its content through the normal versioned update path.
+//
+// The refetch runs outside the insert transaction: a failed INSERT
+// aborts a PostgreSQL transaction, so the lookup must not run inside
+// it. When the winner's row is gone by refetch time (soft-deleted in
+// between), the original conflict error is returned and the next retry
+// recreates the page.
+//
+// Deliberately not ON CONFLICT DO NOTHING: that statement is only
+// valid where the partial index exists, and AutoMigrate-only schemas
+// (several wiki ingest test harnesses) do not have it — the statement
+// itself would fail even with no conflicting row.
+func (r *wikiPageRepository) GetOrCreate(ctx context.Context, page *types.WikiPage) (*types.WikiPage, bool, error) {
+	err := r.Create(ctx, page)
+	if err == nil {
+		return page, true, nil
+	}
+	if !isWikiPageUniqueViolation(err) {
+		return nil, false, err
+	}
+	existing, getErr := r.GetBySlug(ctx, page.KnowledgeBaseID, page.Slug)
+	if getErr != nil {
+		return nil, false, err
+	}
+	return existing, false, nil
+}
+
+// isWikiPageUniqueViolation recognizes a duplicate-key error on both
+// dialects, translated or not. Same shape as isCredentialUniqueViolation.
+func isWikiPageUniqueViolation(err error) bool {
+	if errors.Is(err, gorm.ErrDuplicatedKey) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "duplicate") || strings.Contains(msg, "unique constraint")
+}
+
+// assertWikiKnowledgeBaseActive verifies the page's knowledge base still
+// exists for this tenant. An in-flight Wiki worker may finish after the
+// KB cleanup has run, so the check runs inside the write transaction
+// with a SHARE lock to serialize against the KB soft-delete.
+func assertWikiKnowledgeBaseActive(tx *gorm.DB, page *types.WikiPage) error {
+	var kb types.KnowledgeBase
+	err := tx.Clauses(clause.Locking{Strength: "SHARE"}).Select("id").
+		Where("id = ? AND tenant_id = ?", page.KnowledgeBaseID, page.TenantID).
+		Take(&kb).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return ErrKnowledgeBaseNotFound
+	}
+	return err
 }
 
 // Update updates an existing wiki page record with optimistic locking.
 // Increments version — use only for content changes visible to the user.
 // The caller must set page.Version to the expected current version.
+//
+// The write goes through an explicit column map (not GORM's struct Updates)
+// so cleared fields persist: struct Updates skips zero values, which used to
+// make "empty the summary" silently not stick while the follow-up UpdateMeta
+// map call *did* write empty status — one inconsistent half-update. The map
+// covers every column UpdatePage mutates, so no UpdateMeta chaser is needed.
 func (r *wikiPageRepository) Update(ctx context.Context, page *types.WikiPage) error {
+	return updateWikiPageRow(r.db.WithContext(ctx), page)
+}
+
+// UpdateWithRevision snapshots the version being superseded and applies the
+// update atomically. Doing both in one transaction is what makes the history
+// trustworthy: a failed update can no longer leave behind a snapshot of a
+// version that is still current, which would show up twice in the history
+// and be un-revertable.
+func (r *wikiPageRepository) UpdateWithRevision(
+	ctx context.Context, page *types.WikiPage, rev *types.WikiPageRevision,
+) error {
+	write := func(tx *gorm.DB) error {
+		// 进度路径已先锁定回执和页面；在同一事务内再核对本次模型读取的快照。
+		// 普通写入仍由外层短事务保护，不能让快照检查与正文保存分离。
+		if err := checkWikiPageWriteSnapshot(tx, page); err != nil {
+			return err
+		}
+		if rev != nil {
+			rev.EditedAt = normalizeTimeUTC(rev.EditedAt)
+			rev.CreatedAt = normalizeTimeUTC(rev.CreatedAt)
+			// An already-present (page_id, version) pair means a concurrent
+			// writer snapshotted the same version first; its copy is
+			// identical, so leaving it alone is correct.
+			if err := tx.Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "page_id"}, {Name: "version"}},
+				DoNothing: true,
+			}).Create(rev).Error; err != nil {
+				return err
+			}
+		}
+		return updateWikiPageRow(tx, page)
+	}
+	if types.WikiPageProgressCommitFromContext(ctx) != nil {
+		return r.withWikiPageProgressWrite(ctx, page, false, write)
+	}
+	return r.db.WithContext(ctx).Transaction(write)
+}
+
+// updateWikiPageRow performs the versioned page write on the given handle
+// (plain connection or transaction). On failure page.Version is restored so
+// the caller never observes a bumped version for a write that did not land.
+func updateWikiPageRow(db *gorm.DB, page *types.WikiPage) error {
+	normalizeWikiPageTimes(page)
+	if page.UpdatedAt.IsZero() {
+		page.UpdatedAt = time.Now().UTC()
+	}
 	expectedVersion := page.Version
 	page.Version = expectedVersion + 1
 
-	result := r.db.WithContext(ctx).
+	result := db.
 		Model(page).
-		Where("id = ? AND version = ?", page.ID, expectedVersion).
-		Updates(page)
+		Where("id = ? AND version = ? AND contribution_version = ?",
+			page.ID, expectedVersion, page.ContributionVersion).
+		Updates(map[string]interface{}{
+			"title":            page.Title,
+			"content":          page.Content,
+			"summary":          page.Summary,
+			"page_type":        page.PageType,
+			"status":           page.Status,
+			"aliases":          page.Aliases,
+			"out_links":        page.OutLinks,
+			"source_refs":      page.SourceRefs,
+			"chunk_refs":       page.ChunkRefs,
+			"page_metadata":    page.PageMetadata,
+			"parent_slug":      page.ParentSlug,
+			"folder_id":        page.FolderID,
+			"category_path":    page.CategoryPath,
+			"wiki_path":        page.WikiPath,
+			"depth":            page.Depth,
+			"sort_order":       page.SortOrder,
+			"last_edit_source": page.LastEditSource,
+			"last_editor_id":   page.LastEditorID,
+			"version":          page.Version,
+			"updated_at":       page.UpdatedAt,
+		})
 	if result.Error != nil {
+		page.Version = expectedVersion
 		return result.Error
 	}
 	if result.RowsAffected == 0 {
+		page.Version = expectedVersion
 		// Could be not found or version conflict — check which
 		var count int64
-		r.db.WithContext(ctx).Model(&types.WikiPage{}).Where("id = ?", page.ID).Count(&count)
+		db.Model(&types.WikiPage{}).Where("id = ?", page.ID).Count(&count)
 		if count == 0 {
 			return ErrWikiPageNotFound
 		}
 		return ErrWikiPageConflict
 	}
 	return nil
+}
+
+// wikiRevisionListColumns is the projection for revision listings — every
+// column except the potentially multi-hundred-KB content body.
+const wikiRevisionListColumns = "id, tenant_id, knowledge_base_id, page_id, slug, version, " +
+	"title, page_type, status, summary, aliases, edit_source, editor_id, edited_at, created_at"
+
+// ListRevisions returns snapshots for a page newest-first, content omitted.
+func (r *wikiPageRepository) ListRevisions(
+	ctx context.Context, kbID string, pageID string, limit int, offset int,
+) ([]*types.WikiPageRevision, int64, error) {
+	base := r.db.WithContext(ctx).Model(&types.WikiPageRevision{}).
+		Where("knowledge_base_id = ? AND page_id = ?", kbID, pageID)
+
+	var total int64
+	if err := base.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+
+	var revs []*types.WikiPageRevision
+	if err := base.
+		Select(wikiRevisionListColumns).
+		Order("version DESC").
+		Limit(limit).
+		Offset(offset).
+		Find(&revs).Error; err != nil {
+		return nil, 0, err
+	}
+	return revs, total, nil
+}
+
+// GetRevision returns one snapshot with content.
+func (r *wikiPageRepository) GetRevision(
+	ctx context.Context, kbID string, pageID string, version int,
+) (*types.WikiPageRevision, error) {
+	var rev types.WikiPageRevision
+	if err := r.db.WithContext(ctx).
+		Where("knowledge_base_id = ? AND page_id = ? AND version = ?", kbID, pageID, version).
+		First(&rev).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrWikiPageNotFound
+		}
+		return nil, err
+	}
+	return &rev, nil
+}
+
+// PruneRevisions applies the two-tier retention described by req: the soft
+// cap only touches snapshots whose author is listed as prunable, the hard cap
+// applies to everything.
+func (r *wikiPageRepository) PruneRevisions(ctx context.Context, req types.WikiRevisionPruneRequest) error {
+	if req.PageID == "" {
+		return nil
+	}
+	db := r.db.WithContext(ctx)
+	if req.KeepFromVersion > 0 && len(req.PrunableSources) > 0 {
+		if err := db.
+			Where("page_id = ? AND version < ? AND edit_source IN ?",
+				req.PageID, req.KeepFromVersion, req.PrunableSources).
+			Delete(&types.WikiPageRevision{}).Error; err != nil {
+			return err
+		}
+	}
+	if req.HardKeepFromVersion > 0 {
+		if err := db.
+			Where("page_id = ? AND version < ?", req.PageID, req.HardKeepFromVersion).
+			Delete(&types.WikiPageRevision{}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// DeleteRevisionsByPage hard-deletes a page's whole snapshot history. Pages
+// themselves are soft-deleted, but a soft-deleted page is unreachable through
+// every read path, so its snapshots would be dead weight — and they are the
+// bulkiest rows the wiki stores.
+func (r *wikiPageRepository) DeleteRevisionsByPage(ctx context.Context, pageID string) error {
+	if pageID == "" {
+		return nil
+	}
+	return r.db.WithContext(ctx).
+		Where("page_id = ?", pageID).
+		Delete(&types.WikiPageRevision{}).Error
 }
 
 // UpdateAutoLinkedContent persists content changes produced by the automatic
@@ -98,36 +416,112 @@ func (r *wikiPageRepository) UpdateAutoLinkedContent(ctx context.Context, page *
 	return nil
 }
 
-// UpdateMeta updates bookkeeping / provenance fields WITHOUT incrementing the
-// version number. "Content" for versioning purposes is the user-visible page
-// body (title/content/summary/page_type/status); everything else — links,
-// source refs, chunk refs, page_metadata — is considered bookkeeping and is
-// refreshed here so the version counter only advances on real edits.
-//
-// Used by link maintenance, re-ingest (same-content case), and status changes.
+// UpdateMeta 保存来源、状态和目录等元数据，不修改反链或版本。
 func (r *wikiPageRepository) UpdateMeta(ctx context.Context, page *types.WikiPage) error {
-	result := r.db.WithContext(ctx).
-		Model(page).
-		Where("id = ?", page.ID).
-		Updates(map[string]interface{}{
-			"in_links":      page.InLinks,
-			"out_links":     page.OutLinks,
-			"status":        page.Status,
-			"source_refs":   page.SourceRefs,
-			"chunk_refs":    page.ChunkRefs,
-			"page_metadata": page.PageMetadata,
-			"parent_slug":   page.ParentSlug,
-			"folder_id":     page.FolderID,
-			"category_path": page.CategoryPath,
-			"wiki_path":     page.WikiPath,
-			"depth":         page.Depth,
-			"sort_order":    page.SortOrder,
-			"updated_at":    page.UpdatedAt,
+	write := func(tx *gorm.DB) error {
+		if err := checkWikiPageWriteSnapshot(tx, page); err != nil {
+			return err
+		}
+		return updateWikiPageMetaRow(tx, page)
+	}
+	if types.WikiPageProgressCommitFromContext(ctx) != nil {
+		// 只复用持久进度的事务，不另起事务或改变回执、页面的锁顺序。
+		return r.withWikiPageProgressWrite(ctx, page, false, write)
+	}
+	if _, guarded := types.WikiPageWriteSnapshotFromContext(ctx); guarded {
+		return r.db.WithContext(ctx).Transaction(write)
+	}
+	return updateWikiPageMetaRow(r.db.WithContext(ctx), page)
+}
+
+// PublishDraftPage 只发布身份仍匹配的草稿，不能把调用方的旧元数据快照写回。
+// 已发布或归档的存活页不再更新；回执版本过期时跳过，删除、替换或范围不符时返回未找到。
+func (r *wikiPageRepository) PublishDraftPage(
+	ctx context.Context, tenantID uint64, kbID, pageID, slug string,
+) error {
+	publication, guarded := types.WikiPagePublicationFromContext(ctx)
+	if guarded && (publication.TenantID != tenantID || publication.KnowledgeBaseID != kbID ||
+		publication.PageID != pageID || publication.Slug != slug || publication.PageVersion <= 0) {
+		return errors.New("invalid wiki page publication: identity or receipt version does not match")
+	}
+	write := func(db *gorm.DB) error {
+		identity := "tenant_id = ? AND knowledge_base_id = ? AND id = ? AND slug = ?"
+		query := db.Model(&types.WikiPage{}).
+			Where(identity, tenantID, kbID, pageID, slug).
+			Where("status = ?", types.WikiPageStatusDraft)
+		if guarded {
+			// 版本由已提交回执授权；必须与状态在同一条 SQL 中比较，不能发布读取后保存的新草稿。
+			query = query.Where("version = ?", publication.PageVersion)
+		}
+		result := query.Updates(map[string]interface{}{
+			"status":     types.WikiPageStatusPublished,
+			"updated_at": time.Now().UTC(),
 		})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected > 0 {
+			return nil
+		}
+		// 保留相同身份和软删除条件，避免把已删除的旧页或同路径新页当作发布成功。
+		var count int64
+		if err := db.Model(&types.WikiPage{}).
+			Where(identity, tenantID, kbID, pageID, slug).Count(&count).Error; err != nil {
+			return err
+		}
+		if count == 0 {
+			return ErrWikiPageNotFound
+		}
+		return nil
+	}
+	db := r.db.WithContext(ctx)
+	if guarded && publication.Claim != (types.WikiProgressClaim{}) {
+		return db.Transaction(func(tx *gorm.DB) error {
+			if err := lockWikiPublication(tx, publication); err != nil {
+				return err
+			}
+			return write(tx)
+		})
+	}
+	return write(db)
+}
+
+// updateWikiPageMetaRow 保持原有元数据写入语义，同时允许与持久进度共用一个事务。
+func updateWikiPageMetaRow(db *gorm.DB, page *types.WikiPage) error {
+	// 反链由专用原子操作维护，避免这份元数据快照覆盖并发添加的链接。
+	fields := map[string]interface{}{
+		"out_links":     page.OutLinks,
+		"aliases":       page.Aliases,
+		"status":        page.Status,
+		"source_refs":   page.SourceRefs,
+		"chunk_refs":    page.ChunkRefs,
+		"page_metadata": page.PageMetadata,
+		"parent_slug":   page.ParentSlug,
+		"folder_id":     page.FolderID,
+		"category_path": page.CategoryPath,
+		"wiki_path":     page.WikiPath,
+		"depth":         page.Depth,
+		"sort_order":    page.SortOrder,
+		"updated_at":    page.UpdatedAt,
+	}
+	expected := page.ContributionVersion
+	commit := types.WikiPageProgressCommitFromContext(db.Statement.Context)
+	if commit != nil && len(commit.Contributions) > 0 {
+		fields["contribution_version"] = page.ContributionVersion
+		expected--
+	}
+	result := db.Model(page).Where("id = ? AND contribution_version = ?", page.ID, expected).Updates(fields)
 	if result.Error != nil {
 		return result.Error
 	}
 	if result.RowsAffected == 0 {
+		var count int64
+		if err := db.Model(&types.WikiPage{}).Where("id=?", page.ID).Count(&count).Error; err != nil {
+			return err
+		}
+		if count > 0 {
+			return ErrWikiPageConflict
+		}
 		return ErrWikiPageNotFound
 	}
 	return nil
@@ -142,6 +536,11 @@ func (r *wikiPageRepository) GetByID(ctx context.Context, id string) (*types.Wik
 		}
 		return nil, err
 	}
+	snapshot, err := types.WikiPageProgressSnapshot(&page)
+	if err != nil {
+		return nil, err
+	}
+	page.ProgressSnapshot = snapshot
 	return &page, nil
 }
 
@@ -156,6 +555,11 @@ func (r *wikiPageRepository) GetBySlug(ctx context.Context, kbID string, slug st
 		}
 		return nil, err
 	}
+	snapshot, err := types.WikiPageProgressSnapshot(&page)
+	if err != nil {
+		return nil, err
+	}
+	page.ProgressSnapshot = snapshot
 	return &page, nil
 }
 
@@ -164,6 +568,13 @@ func (r *wikiPageRepository) List(ctx context.Context, req *types.WikiPageListRe
 	query := r.db.WithContext(ctx).Model(&types.WikiPage{}).
 		Where("knowledge_base_id = ?", req.KnowledgeBaseID)
 
+	if req.SourceRef != "" {
+		predicate, args, err := r.wikiSourceRefsMatchPredicate([]string{req.SourceRef})
+		if err != nil {
+			return nil, 0, err
+		}
+		query = query.Where(predicate, args...)
+	}
 	if pageTypes := types.SplitWikiPageTypes(req.PageType); len(pageTypes) == 1 {
 		query = query.Where("page_type = ?", pageTypes[0])
 	} else if len(pageTypes) > 1 {
@@ -172,31 +583,47 @@ func (r *wikiPageRepository) List(ctx context.Context, req *types.WikiPageListRe
 	if req.Status != "" {
 		query = query.Where("status = ?", req.Status)
 	}
-	if req.Query != "" {
-		// Use PostgreSQL full-text search + ILIKE for aliases
-		query = query.Where(
-			"(to_tsvector('simple', coalesce(title, '') || ' ' || coalesce(content, '')) @@ plainto_tsquery('simple', ?) OR aliases::text ILIKE ?)",
-			req.Query,
-			"%"+req.Query+"%",
-		)
+	if terms := strings.Fields(req.Query); len(terms) > 0 {
+		// Match each whitespace-separated keyword as a case-insensitive
+		// substring across title, content, and aliases on both PostgreSQL and
+		// SQLite. Splitting terms preserves PostgreSQL's prior multi-word
+		// cross-field plainto_tsquery matching while restoring Chinese
+		// substring search that 'simple' tsvector could not segment.
+		for _, term := range terms {
+			pattern := "%" + escapeLikeKeyword(term) + "%"
+			query = query.Where(
+				"(LOWER(title) LIKE LOWER(?) ESCAPE ? OR "+
+					"LOWER(content) LIKE LOWER(?) ESCAPE ? OR "+
+					"LOWER(CAST(aliases AS TEXT)) LIKE LOWER(?) ESCAPE ?)",
+				pattern, likeEscapeChar, pattern, likeEscapeChar, pattern, likeEscapeChar,
+			)
+		}
 	}
 	// Directory filters are pushed to SQL so the DB does the counting and
 	// pagination instead of loading every page of the type into memory. `depth`
 	// is a cached column (= len(category_path)); `category_path` is a JSON column
-	// whose stored text is json.Marshal of the cleaned path, so we compare
-	// against the same encoding. Postgres needs an explicit jsonb cast for array
-	// equality; SQLite stores JSON as TEXT and compares directly.
+	// whose stored text is json.Marshal of the folder path segments, so we
+	// compare against the same encoding (literal segments, since the filter is a
+	// folder path and folder names are authoritative). Postgres needs an explicit
+	// jsonb cast for array equality; SQLite stores JSON as TEXT and compares
+	// directly.
 	if req.FolderID != nil {
 		query = query.Where("folder_id = ?", *req.FolderID)
 	}
 	if req.CategoryDepth != nil {
 		query = query.Where("depth = ?", *req.CategoryDepth)
 	}
-	if wantPath := types.CleanWikiCategoryPath(req.CategoryPath); len(wantPath) > 0 {
+	if wantPath := types.TrimWikiFolderSegments(req.CategoryPath); len(wantPath) > 0 {
 		if encoded, err := json.Marshal([]string(wantPath)); err == nil {
-			if r.db.Dialector != nil && r.db.Dialector.Name() == "postgres" {
+			switch dialect.Name(r.db) {
+			case dialect.Postgres:
 				query = query.Where("category_path::jsonb = ?::jsonb", string(encoded))
-			} else {
+			case dialect.SQLite:
+				// StringArray.Value yields []byte, which SQLite stores as a BLOB;
+				// a BLOB never compares equal to a TEXT bind, so compare the
+				// text form instead.
+				query = query.Where("CAST(category_path AS TEXT) = ?", string(encoded))
+			default:
 				query = query.Where("category_path = ?", string(encoded))
 			}
 		}
@@ -207,26 +634,7 @@ func (r *wikiPageRepository) List(ctx context.Context, req *types.WikiPageListRe
 		return nil, 0, err
 	}
 
-	// Sort
-	sortBy := "updated_at"
-	if req.SortBy != "" {
-		switch req.SortBy {
-		case "title", "created_at", "updated_at", "page_type", "wiki_path", "sort_order", "depth":
-			sortBy = req.SortBy
-		}
-	}
-	sortOrder := "DESC"
-	if req.SortOrder == "asc" {
-		sortOrder = "ASC"
-	}
-	if sortBy == "wiki_path" {
-		query = query.Order(r.wikiCategoryRankOrder()).
-			Order(fmt.Sprintf("wiki_path %s", sortOrder)).
-			Order("sort_order ASC").
-			Order("title ASC")
-	} else {
-		query = query.Order(fmt.Sprintf("%s %s", sortBy, sortOrder))
-	}
+	query = r.applyWikiPageListOrder(query, req.SortBy, req.SortOrder)
 
 	page := req.Page
 	if page < 1 {
@@ -314,39 +722,103 @@ func (r *wikiPageRepository) ListByTypeLight(
 	return entries, total, nil
 }
 
-// ListBySourceRef retrieves all wiki pages that reference a given source knowledge ID.
-// Handles both old format ("knowledgeID") and new format ("knowledgeID|title") in source_refs JSON array.
-func (r *wikiPageRepository) ListBySourceRef(ctx context.Context, kbID string, sourceKnowledgeID string) ([]*types.WikiPage, error) {
-	// Build the JSON needle safely so arbitrary IDs cannot break out of the
-	// quoted string (e.g. ids containing quotes or backslashes).
-	needle, err := json.Marshal([]string{sourceKnowledgeID})
-	if err != nil {
-		return nil, fmt.Errorf("marshal source ref needle: %w", err)
+const (
+	// sqliteSourceRefsArrayExpr normalizes source_refs to a valid JSON array
+	// string for json_each(). StringArray.Value stores []byte as a SQLite BLOB
+	// (and nil slices as "null"), while SQL defaults store TEXT, so casting to
+	// TEXT keeps JSON1 parsing consistent across both storage classes.
+	sqliteSourceRefsArrayExpr = "CASE " +
+		"WHEN source_refs IS NULL OR NOT json_valid(CAST(source_refs AS TEXT)) THEN '[]' " +
+		"WHEN json_type(CAST(source_refs AS TEXT)) = 'array' THEN CAST(source_refs AS TEXT) " +
+		"ELSE '[]' END"
+
+	// sqliteSourceRefKIDExpr extracts the trimmed knowledge ID from a
+	// source_refs entry ("kid" or "kid|title"), matching
+	// types.WikiSourceKnowledgeID.
+	sqliteSourceRefKIDExpr = "trim(CASE " +
+		"WHEN instr(ref.value, '|') > 0 THEN substr(ref.value, 1, instr(ref.value, '|') - 1) " +
+		"ELSE ref.value END, ' ' || char(9) || char(10) || char(13))"
+)
+
+// wikiSourceRefsMatchPredicate builds a dialect-aware WHERE predicate matching
+// rows whose source_refs JSON array references any ID in kids, in either bare
+// ("kid") or titled ("kid|title") form. Empty IDs are skipped; when no valid
+// ID remains it returns an empty predicate so callers can short-circuit.
+func (r *wikiPageRepository) wikiSourceRefsMatchPredicate(kids []string) (string, []interface{}, error) {
+	unique := make([]string, 0, len(kids))
+	seen := make(map[string]struct{}, len(kids))
+	for _, kid := range kids {
+		kid = strings.TrimSpace(kid)
+		if kid == "" {
+			continue
+		}
+		if _, ok := seen[kid]; ok {
+			continue
+		}
+		seen[kid] = struct{}{}
+		unique = append(unique, kid)
+	}
+	if len(unique) == 0 {
+		return "", nil, nil
 	}
 
-	// For the "knowledgeID|title" prefix form, match against the JSON-encoded
-	// value: json.Marshal escapes special chars so the LIKE pattern is safe.
-	prefix, err := json.Marshal(sourceKnowledgeID + "|")
+	if dialect.IsSQLite(r.db) {
+		if len(unique) == 1 {
+			predicate := "EXISTS (SELECT 1 FROM json_each(" + sqliteSourceRefsArrayExpr + ") AS ref " +
+				"WHERE ref.type = 'text' AND (" + sqliteSourceRefKIDExpr + ") = ?)"
+			return predicate, []interface{}{unique[0]}, nil
+		}
+		predicate := "EXISTS (SELECT 1 FROM json_each(" + sqliteSourceRefsArrayExpr + ") AS ref " +
+			"WHERE ref.type = 'text' AND (" + sqliteSourceRefKIDExpr + ") IN ?)"
+		return predicate, []interface{}{unique}, nil
+	}
+
+	clauses := make([]string, 0, len(unique)*2)
+	args := make([]interface{}, 0, len(unique)*3)
+	for _, kid := range unique {
+		// Build the JSON needle safely so arbitrary IDs cannot break out of
+		// the quoted string (e.g. IDs containing quotes or backslashes).
+		needle, err := json.Marshal([]string{kid})
+		if err != nil {
+			return "", nil, fmt.Errorf("marshal source ref needle: %w", err)
+		}
+		clauses = append(clauses, "source_refs @> ?::jsonb")
+		args = append(args, string(needle))
+
+		// For the "knowledgeID|title" prefix form, match against the
+		// JSON-encoded value: json.Marshal escapes special chars, and stripping
+		// the trailing quote lets LIKE continue into the title portion.
+		prefix, err := json.Marshal(kid + "|")
+		if err != nil {
+			return "", nil, fmt.Errorf("marshal source ref prefix: %w", err)
+		}
+		prefixStr := string(prefix)
+		if len(prefixStr) >= 2 && prefixStr[len(prefixStr)-1] == '"' {
+			prefixStr = prefixStr[:len(prefixStr)-1]
+		}
+		clauses = append(clauses, "source_refs::text LIKE ? ESCAPE ?")
+		args = append(args, "%"+escapeLikePattern(prefixStr)+"%", likeEscapeChar)
+	}
+	return "(" + strings.Join(clauses, " OR ") + ")", args, nil
+}
+
+// ListBySourceRef retrieves all wiki pages that reference a given source knowledge ID.
+// Handles both old format ("knowledgeID") and new format ("knowledgeID|title") in source_refs JSON array.
+func (r *wikiPageRepository) ListBySourceRef(
+	ctx context.Context, kbID string, sourceKnowledgeID string,
+) ([]*types.WikiPage, error) {
+	predicate, args, err := r.wikiSourceRefsMatchPredicate([]string{sourceKnowledgeID})
 	if err != nil {
-		return nil, fmt.Errorf("marshal source ref prefix: %w", err)
+		return nil, err
 	}
-	// prefix is a JSON string including the surrounding quotes; e.g. "abc|".
-	// We strip the trailing quote so LIKE can continue into the title portion.
-	prefixStr := string(prefix)
-	if len(prefixStr) >= 2 && prefixStr[len(prefixStr)-1] == '"' {
-		prefixStr = prefixStr[:len(prefixStr)-1]
+	if predicate == "" {
+		return nil, nil
 	}
-	// Escape LIKE metacharacters in the already-JSON-escaped prefix, then wrap
-	// with %…% to match anywhere in the serialized JSON array.
-	likePattern := "%" + escapeLikePattern(prefixStr) + "%"
 
 	var pages []*types.WikiPage
 	if err := r.db.WithContext(ctx).
-		Where("knowledge_base_id = ? AND (source_refs @> ?::jsonb OR source_refs::text LIKE ?)",
-			kbID,
-			string(needle),
-			likePattern,
-		).
+		Where("knowledge_base_id = ?", kbID).
+		Where(predicate, args...).
 		Find(&pages).Error; err != nil {
 		return nil, err
 	}
@@ -359,32 +831,26 @@ func (r *wikiPageRepository) ListBySourceRef(ctx context.Context, kbID string, s
 // column so the wiki ingest pipeline doesn't have to load full rows when
 // it only needs a "before" set of slugs.
 //
-// Backed by idx_wiki_pages_source_refs (GIN jsonb_path_ops) for the
-// containment branch and idx_wiki_pages_source_refs_text for the legacy
-// text-LIKE branch — both added in migration 000041.
-func (r *wikiPageRepository) ListSlugsBySourceRef(ctx context.Context, kbID string, sourceKnowledgeID string) ([]string, error) {
-	needle, err := json.Marshal([]string{sourceKnowledgeID})
+// On PostgreSQL, the containment branch uses idx_wiki_pages_source_refs (GIN
+// jsonb_path_ops, included by migration 000041). The legacy text-LIKE branch
+// is a substring match, so migration 000143 drops the tsvector index that
+// could never serve it. On SQLite, matches array elements via json_each().
+func (r *wikiPageRepository) ListSlugsBySourceRef(
+	ctx context.Context, kbID string, sourceKnowledgeID string,
+) ([]string, error) {
+	predicate, args, err := r.wikiSourceRefsMatchPredicate([]string{sourceKnowledgeID})
 	if err != nil {
-		return nil, fmt.Errorf("marshal source ref needle: %w", err)
+		return nil, err
 	}
-	prefix, err := json.Marshal(sourceKnowledgeID + "|")
-	if err != nil {
-		return nil, fmt.Errorf("marshal source ref prefix: %w", err)
+	if predicate == "" {
+		return nil, nil
 	}
-	prefixStr := string(prefix)
-	if len(prefixStr) >= 2 && prefixStr[len(prefixStr)-1] == '"' {
-		prefixStr = prefixStr[:len(prefixStr)-1]
-	}
-	likePattern := "%" + escapeLikePattern(prefixStr) + "%"
 
 	var slugs []string
 	if err := r.db.WithContext(ctx).
 		Model(&types.WikiPage{}).
-		Where("knowledge_base_id = ? AND (source_refs @> ?::jsonb OR source_refs::text LIKE ?)",
-			kbID,
-			string(needle),
-			likePattern,
-		).
+		Where("knowledge_base_id = ?", kbID).
+		Where(predicate, args...).
 		Pluck("slug", &slugs).Error; err != nil {
 		return nil, err
 	}
@@ -561,7 +1027,7 @@ WHERE knowledge_base_id = ? AND id = ? AND deleted_at IS NULL
   AND NOT EXISTS (
     SELECT 1 FROM wiki_folders AS child
     WHERE child.knowledge_base_id = ? AND child.parent_id = ? AND child.deleted_at IS NULL
-  )`, time.Now(), kbID, id, kbID, id, kbID, id)
+  )`, time.Now().UTC(), kbID, id, kbID, id, kbID, id)
 	if result.Error != nil {
 		return result.Error
 	}
@@ -649,59 +1115,27 @@ func (r *wikiPageRepository) ListSummariesByKnowledgeIDs(
 	kbID string,
 	kids []string,
 ) (map[string]string, error) {
-	if len(kids) == 0 {
+	predicate, args, err := r.wikiSourceRefsMatchPredicate(kids)
+	if err != nil {
+		return nil, err
+	}
+	if predicate == "" {
 		return nil, nil
 	}
 
-	// Build a JSONB containment-OR with one needle per knowledge id,
-	// plus a single text-LIKE OR over the legacy prefix forms. The
-	// containment branches each get their own GIN index probe; the
-	// LIKE branch falls back to the text fulltext GIN.
 	type row struct {
 		Content    string            `gorm:"column:content"`
 		SourceRefs types.StringArray `gorm:"column:source_refs"`
 	}
 
-	q := r.db.WithContext(ctx).
+	var rows []row
+	if err := r.db.WithContext(ctx).
 		Model(&types.WikiPage{}).
 		Select("content", "source_refs").
 		Where("knowledge_base_id = ? AND page_type = ? AND status <> ?",
-			kbID, types.WikiPageTypeSummary, types.WikiPageStatusArchived)
-
-	// Build OR clauses without using overly-clever GORM tricks: assemble
-	// raw SQL fragments + args. Keeping this defensive because source_refs
-	// patterns include user-controlled knowledge ids.
-	clauses := make([]string, 0, len(kids)*2)
-	args := make([]interface{}, 0, len(kids)*2)
-	for _, kid := range kids {
-		if kid == "" {
-			continue
-		}
-		needle, err := json.Marshal([]string{kid})
-		if err != nil {
-			return nil, fmt.Errorf("marshal kid needle: %w", err)
-		}
-		clauses = append(clauses, "source_refs @> ?::jsonb")
-		args = append(args, string(needle))
-
-		prefix, err := json.Marshal(kid + "|")
-		if err != nil {
-			return nil, fmt.Errorf("marshal kid prefix: %w", err)
-		}
-		prefixStr := string(prefix)
-		if len(prefixStr) >= 2 && prefixStr[len(prefixStr)-1] == '"' {
-			prefixStr = prefixStr[:len(prefixStr)-1]
-		}
-		clauses = append(clauses, "source_refs::text LIKE ?")
-		args = append(args, "%"+escapeLikePattern(prefixStr)+"%")
-	}
-	if len(clauses) == 0 {
-		return nil, nil
-	}
-	q = q.Where("("+strings.Join(clauses, " OR ")+")", args...)
-
-	var rows []row
-	if err := q.Scan(&rows).Error; err != nil {
+			kbID, types.WikiPageTypeSummary, types.WikiPageStatusArchived).
+		Where(predicate, args...).
+		Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 
@@ -711,17 +1145,14 @@ func (r *wikiPageRepository) ListSummariesByKnowledgeIDs(
 	// same content string.
 	kidSet := make(map[string]struct{}, len(kids))
 	for _, kid := range kids {
-		if kid != "" {
+		if kid = strings.TrimSpace(kid); kid != "" {
 			kidSet[kid] = struct{}{}
 		}
 	}
 	out := make(map[string]string, len(rows))
 	for _, r := range rows {
 		for _, ref := range r.SourceRefs {
-			refKID := ref
-			if pipeIdx := strings.Index(ref, "|"); pipeIdx > 0 {
-				refKID = ref[:pipeIdx]
-			}
+			refKID := types.WikiSourceKnowledgeID(ref)
 			if _, want := kidSet[refKID]; !want {
 				continue
 			}
@@ -804,7 +1235,7 @@ func (r *wikiPageRepository) ListPagesCursor(
 		limit = 500
 	}
 	q := r.db.WithContext(ctx).
-		Where("knowledge_base_id = ?", kbID).
+		Where("knowledge_base_id = ? AND status <> ?", kbID, types.WikiPageStatusArchived).
 		Order("id ASC").
 		Limit(limit)
 	if cursor != "" {
@@ -858,16 +1289,13 @@ func (r *wikiPageRepository) ListByTypeRecent(
 }
 
 // FindSimilarPages returns the top-k entity/concept pages whose lowercase
-// title is most similar to the given query under PostgreSQL pg_trgm
-// trigram similarity. Backed by idx_wiki_pages_title_trgm (GIN
-// gin_trgm_ops, migration 000041). Used by the dedup pre-filter to
-// surface candidate merge targets without loading every entity/concept
-// page into Go.
+// title is most similar to the given query. PostgreSQL uses pg_trgm backed by
+// idx_wiki_pages_title_trgm (GIN gin_trgm_ops, migration 000041). SQLite does
+// not implement pg_trgm, so Lite loads the filtered title projection and ranks
+// it with a compatible padded-trigram Jaccard fallback in Go.
 //
 // types is an optional page_type allow-list; empty means entity+concept.
-// limit is clamped to [1, 50]. Pages whose title similarity is below
-// 0.1 are dropped server-side via the `%` operator (which respects
-// pg_trgm.similarity_threshold).
+// limit is clamped to [1, 50].
 func (r *wikiPageRepository) FindSimilarPages(
 	ctx context.Context,
 	kbID string,
@@ -889,6 +1317,9 @@ func (r *wikiPageRepository) FindSimilarPages(
 	}
 
 	q := strings.ToLower(strings.TrimSpace(query))
+	if dialect.IsSQLite(r.db) {
+		return r.findSimilarPagesSQLite(ctx, kbID, q, pageTypes, limit)
+	}
 
 	var rows []types.WikiPageLite
 	if err := r.db.WithContext(ctx).
@@ -901,19 +1332,217 @@ func (r *wikiPageRepository) FindSimilarPages(
 		Scan(&rows).Error; err != nil {
 		return nil, err
 	}
-	out := make([]*types.WikiPageLite, len(rows))
-	for i := range rows {
-		r := rows[i]
-		out[i] = &r
+	return wikiPageLitePointers(rows), nil
+}
+
+// findSimilarPagesSQLite is the Lite equivalent of the PostgreSQL pg_trgm
+// query above. SQLite has no pg_trgm extension or compatible similarity
+// operator, so it fetches only the dedup projection and ranks padded rune
+// trigrams in-process. The corpus is already scoped to one knowledge base and
+// the entity/concept page types before any rows enter Go.
+func (r *wikiPageRepository) findSimilarPagesSQLite(
+	ctx context.Context,
+	kbID, query string,
+	pageTypes []string,
+	limit int,
+) ([]*types.WikiPageLite, error) {
+	var rows []types.WikiPageLite
+	if err := r.db.WithContext(ctx).
+		Model(&types.WikiPage{}).
+		Select("slug, title, page_type, status, aliases, out_links").
+		Where("knowledge_base_id = ? AND page_type IN ? AND status <> ?",
+			kbID, pageTypes, types.WikiPageStatusArchived).
+		Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+
+	queryGrams := wikiTitleTrigrams(query)
+	scored := make([]scoredWikiPageLite, 0, len(rows))
+	for _, row := range rows {
+		score := wikiTrigramJaccard(queryGrams, wikiTitleTrigrams(row.Title))
+		if score >= wikiSQLiteTrigramScoreFloor {
+			scored = append(scored, scoredWikiPageLite{page: row, score: score})
+		}
+	}
+	sort.SliceStable(scored, func(i, j int) bool {
+		if scored[i].score != scored[j].score {
+			return scored[i].score > scored[j].score
+		}
+		return scored[i].page.Slug < scored[j].page.Slug
+	})
+	if len(scored) > limit {
+		scored = scored[:limit]
+	}
+
+	out := make([]*types.WikiPageLite, len(scored))
+	for i := range scored {
+		page := scored[i].page
+		out[i] = &page
 	}
 	return out, nil
 }
 
-// ListAll retrieves all wiki pages in a knowledge base
+// wikiSQLiteTrigramScoreFloor uses pg_trgm's default similarity threshold.
+// It keeps a coincidental shared trigram from entering the dedup prompt on Lite.
+// PostgreSQL deployments may still configure pg_trgm with a different threshold.
+const wikiSQLiteTrigramScoreFloor = 0.3
+
+type scoredWikiPageLite struct {
+	page  types.WikiPageLite
+	score float64
+}
+
+func wikiPageLitePointers(rows []types.WikiPageLite) []*types.WikiPageLite {
+	out := make([]*types.WikiPageLite, len(rows))
+	for i := range rows {
+		row := rows[i]
+		out[i] = &row
+	}
+	return out
+}
+
+// wikiTitleTrigrams follows pg_trgm's word boundaries: non-alphanumeric
+// characters separate words, and each word receives two leading spaces and
+// one trailing space before its rune trigrams are added to the shared set.
+func wikiTitleTrigrams(value string) map[string]struct{} {
+	words := strings.FieldsFunc(strings.ToLower(value), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsNumber(r)
+	})
+	if len(words) == 0 {
+		return nil
+	}
+	grams := make(map[string]struct{})
+	for _, word := range words {
+		runes := append([]rune{' ', ' '}, []rune(word)...)
+		runes = append(runes, ' ')
+		for i := 0; i+3 <= len(runes); i++ {
+			grams[string(runes[i:i+3])] = struct{}{}
+		}
+	}
+	return grams
+}
+
+func wikiTrigramJaccard(left, right map[string]struct{}) float64 {
+	if len(left) == 0 || len(right) == 0 {
+		return 0
+	}
+	if len(left) > len(right) {
+		left, right = right, left
+	}
+	intersection := 0
+	for gram := range left {
+		if _, ok := right[gram]; ok {
+			intersection++
+		}
+	}
+	if intersection == 0 {
+		return 0
+	}
+	return float64(intersection) / float64(len(left)+len(right)-intersection)
+}
+
+func wikiNormalizedTitleSQL(db *gorm.DB) string {
+	if dialect.IsSQLite(db) {
+		// SQLite has no POSIX [[:space:]]. Strip the common separators that
+		// model formatting drift actually produces; callers still re-check
+		// with the Go identity fold so extras cannot leak through.
+		return "lower(replace(replace(replace(replace(replace(replace(title, ' ', ''), char(9), ''), char(10), ''), char(13), ''), char(160), ''), char(12288), ''))"
+	}
+	return "regexp_replace(lower(title), '[[:space:]]+', '', 'g')"
+}
+
+const (
+	wikiNormalizedTitleQueryChunk = 100
+	wikiNormalizedTitleRowCap     = 500
+)
+
+func wikiNormalizedTitleLookupLimit(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	limit := n * 8
+	if limit < 50 {
+		limit = 50
+	}
+	if limit > wikiNormalizedTitleRowCap {
+		limit = wikiNormalizedTitleRowCap
+	}
+	return limit
+}
+
+func uniqNormalizedTitleIdentities(identities []string) []string {
+	if len(identities) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(identities))
+	out := make([]string, 0, len(identities))
+	for _, identity := range identities {
+		identity = strings.TrimSpace(identity)
+		if identity == "" {
+			continue
+		}
+		if _, ok := seen[identity]; ok {
+			continue
+		}
+		seen[identity] = struct{}{}
+		out = append(out, identity)
+	}
+	return out
+}
+
+// FindPagesByNormalizedTitle returns non-archived pages of pageType whose
+// whitespace-stripped, lowercased title equals identity.
+func (r *wikiPageRepository) FindPagesByNormalizedTitle(
+	ctx context.Context,
+	kbID, pageType, identity string,
+) ([]*types.WikiPageLite, error) {
+	return r.FindPagesByNormalizedTitles(ctx, kbID, pageType, []string{identity})
+}
+
+// FindPagesByNormalizedTitles returns non-archived pages of pageType whose
+// whitespace-stripped, lowercased title is in identities.
+func (r *wikiPageRepository) FindPagesByNormalizedTitles(
+	ctx context.Context,
+	kbID, pageType string,
+	identities []string,
+) ([]*types.WikiPageLite, error) {
+	identities = uniqNormalizedTitleIdentities(identities)
+	if kbID == "" || pageType == "" || len(identities) == 0 {
+		return nil, nil
+	}
+
+	normSQL := wikiNormalizedTitleSQL(r.db)
+	out := make([]*types.WikiPageLite, 0, len(identities))
+	for start := 0; start < len(identities); start += wikiNormalizedTitleQueryChunk {
+		end := start + wikiNormalizedTitleQueryChunk
+		if end > len(identities) {
+			end = len(identities)
+		}
+		chunk := identities[start:end]
+		var rows []types.WikiPageLite
+		if err := r.db.WithContext(ctx).
+			Model(&types.WikiPage{}).
+			Select("slug, title, page_type, status, aliases, out_links").
+			Where("knowledge_base_id = ? AND page_type = ? AND status <> ? AND "+normSQL+" IN ?",
+				kbID, pageType, types.WikiPageStatusArchived, chunk).
+			Order("slug ASC").
+			Limit(wikiNormalizedTitleLookupLimit(len(chunk))).
+			Scan(&rows).Error; err != nil {
+			return nil, err
+		}
+		for i := range rows {
+			row := rows[i]
+			out = append(out, &row)
+		}
+	}
+	return out, nil
+}
+
+// ListAll retrieves all non-archived wiki pages in a knowledge base.
 func (r *wikiPageRepository) ListAll(ctx context.Context, kbID string) ([]*types.WikiPage, error) {
 	var pages []*types.WikiPage
 	if err := r.db.WithContext(ctx).
-		Where("knowledge_base_id = ?", kbID).
+		Where("knowledge_base_id = ? AND status <> ?", kbID, types.WikiPageStatusArchived).
 		Order("page_type ASC, title ASC").
 		Find(&pages).Error; err != nil {
 		return nil, err
@@ -924,7 +1553,7 @@ func (r *wikiPageRepository) ListAll(ctx context.Context, kbID string) ([]*types
 // ListRecentForSuggestions returns recent user-visible wiki pages across the given
 // knowledge bases, used as a fallback source for agent suggested questions when
 // the KB has no FAQ entries or AI-generated document questions (typical for
-// Wiki-only KBs). Excludes index/log pages and archived pages.
+// Wiki-only KBs). Excludes the index page and archived pages.
 func (r *wikiPageRepository) ListRecentForSuggestions(
 	ctx context.Context,
 	tenantID uint64,
@@ -938,7 +1567,7 @@ func (r *wikiPageRepository) ListRecentForSuggestions(
 	if err := r.db.WithContext(ctx).
 		Where("tenant_id = ?", tenantID).
 		Where("knowledge_base_id IN ?", kbIDs).
-		Where("page_type NOT IN ?", []string{types.WikiPageTypeIndex, types.WikiPageTypeLog}).
+		Where("page_type <> ?", types.WikiPageTypeIndex).
 		Where("status = ?", types.WikiPageStatusPublished).
 		Where("title <> ''").
 		Order("updated_at DESC").
@@ -951,16 +1580,29 @@ func (r *wikiPageRepository) ListRecentForSuggestions(
 
 // Delete soft-deletes a wiki page by knowledge base ID and slug
 func (r *wikiPageRepository) Delete(ctx context.Context, kbID string, slug string) error {
-	result := r.db.WithContext(ctx).
-		Where("knowledge_base_id = ? AND slug = ?", kbID, slug).
-		Delete(&types.WikiPage{})
-	if result.Error != nil {
-		return result.Error
+	remove := func(tx *gorm.DB) error {
+		result := tx.Where("knowledge_base_id = ? AND slug = ?", kbID, slug).Delete(&types.WikiPage{})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return ErrWikiPageNotFound
+		}
+		return nil
 	}
-	if result.RowsAffected == 0 {
-		return ErrWikiPageNotFound
+	db := r.db.WithContext(ctx)
+	if snapshot, guarded := types.WikiPageWriteSnapshotFromContext(ctx); guarded {
+		if snapshot.KnowledgeBaseID != kbID || snapshot.Slug != slug {
+			return ErrWikiPageConflict
+		}
+		return db.Transaction(func(tx *gorm.DB) error {
+			if err := checkWikiPageWriteSnapshot(tx, snapshot); err != nil {
+				return err
+			}
+			return remove(tx)
+		})
 	}
-	return nil
+	return remove(db)
 }
 
 // DeleteByID soft-deletes a wiki page by ID
@@ -977,20 +1619,68 @@ func (r *wikiPageRepository) DeleteByID(ctx context.Context, id string) error {
 	return nil
 }
 
-// escapeLikePattern escapes LIKE / ILIKE metacharacters so the returned string
-// can be safely concatenated with % wildcards without unintended matches.
-// Order matters: escape the backslash first, then the wildcards.
-func escapeLikePattern(s string) string {
-	replacer := strings.NewReplacer(
-		`\`, `\\`,
-		`%`, `\%`,
-		`_`, `\_`,
-	)
-	return replacer.Replace(s)
+// deleteByTenantAndKnowledgeBase deletes model rows for one tenant+KB.
+// The empty-kbID guard prevents a missing predicate from matching every row.
+func (r *wikiPageRepository) deleteByTenantAndKnowledgeBase(
+	ctx context.Context, tenantID uint64, kbID string, model any,
+) error {
+	if kbID == "" {
+		return nil
+	}
+	return r.db.WithContext(ctx).
+		Where("tenant_id = ? AND knowledge_base_id = ?", tenantID, kbID).
+		Delete(model).Error
 }
 
-// Search performs case-insensitive POSIX regex search on wiki pages within a knowledge base.
-// The query is interpreted as a PostgreSQL regular expression (via ~*).
+// DeleteByKnowledgeBaseID soft-deletes all wiki pages in a knowledge base.
+// GORM's Delete on a model with DeletedAt sets deleted_at and subsequent
+// queries auto-filter deleted_at IS NULL, so this is a one-shot UPDATE.
+func (r *wikiPageRepository) DeleteByKnowledgeBaseID(
+	ctx context.Context, tenantID uint64, kbID string,
+) error {
+	return r.deleteByTenantAndKnowledgeBase(ctx, tenantID, kbID, &types.WikiPage{})
+}
+
+// DeleteFoldersByKnowledgeBaseID soft-deletes all wiki folders in a knowledge
+// base, bypassing the emptiness guard that DeleteFolder enforces. The whole
+// KB is being torn down, so non-empty folders must go.
+func (r *wikiPageRepository) DeleteFoldersByKnowledgeBaseID(
+	ctx context.Context, tenantID uint64, kbID string,
+) error {
+	return r.deleteByTenantAndKnowledgeBase(ctx, tenantID, kbID, &types.WikiFolder{})
+}
+
+// DeleteRevisionsByKnowledgeBaseID hard-deletes all wiki page revisions in a
+// knowledge base. wiki_page_revisions has no deleted_at column — it stores
+// immutable snapshots, not soft-deletable rows — so GORM's Delete falls back
+// to a physical DELETE, same as DeleteRevisionsByPage but scoped to the KB
+// via the indexed knowledge_base_id column.
+func (r *wikiPageRepository) DeleteRevisionsByKnowledgeBaseID(
+	ctx context.Context, tenantID uint64, kbID string,
+) error {
+	return r.deleteByTenantAndKnowledgeBase(ctx, tenantID, kbID, &types.WikiPageRevision{})
+}
+
+// DeleteIssuesByKnowledgeBaseID soft-deletes all wiki page issues in a
+// knowledge base. Issues carry DeletedAt, so GORM sets deleted_at and
+// subsequent queries auto-filter them out.
+func (r *wikiPageRepository) DeleteIssuesByKnowledgeBaseID(
+	ctx context.Context, tenantID uint64, kbID string,
+) error {
+	return r.deleteByTenantAndKnowledgeBase(ctx, tenantID, kbID, &types.WikiPageIssue{})
+}
+
+// escapeLikePattern escapes LIKE / ILIKE metacharacters so the returned string
+// can be safely concatenated with % wildcards without unintended matches.
+// It is a thin alias for escapeLikeKeyword, which owns the (order-sensitive)
+// escaping rules; both must stay paired with an explicit ESCAPE clause.
+func escapeLikePattern(s string) string {
+	return escapeLikeKeyword(s)
+}
+
+// Search performs full-text search on wiki pages within a knowledge base.
+// PostgreSQL interprets the query as a case-insensitive POSIX regex (~*);
+// SQLite / Lite matches a literal substring with LIKE (wildcards escaped).
 //
 // Results are ranked by where the query hit, highest-relevance first:
 //
@@ -1004,7 +1694,63 @@ func escapeLikePattern(s string) string {
 // see pages like "华为" or "Index" ahead of the actual 王新 page just
 // because they mention 王新 in their body and were updated more recently.
 // updated_at stays as the tiebreaker so same-rank ties stay deterministic.
-func (r *wikiPageRepository) Search(ctx context.Context, kbID string, query string, limit int) ([]*types.WikiPage, error) {
+func (r *wikiPageRepository) Search(
+	ctx context.Context, kbID string, query string, limit int,
+) ([]*types.WikiPage, error) {
+	return r.SearchAcross(ctx, []string{kbID}, query, limit)
+}
+
+// SearchLiteral preserves literal text across PostgreSQL regex and SQLite LIKE.
+func (r *wikiPageRepository) SearchLiteral(
+	ctx context.Context, kbID, query string, limit int,
+) ([]*types.WikiPage, error) {
+	if !dialect.IsSQLite(r.db) {
+		query = regexp.QuoteMeta(query)
+	}
+	return r.Search(ctx, kbID, query, limit)
+}
+
+func wikiSearchPredicate(column, op string, withEscape bool) string {
+	if withEscape {
+		return column + " " + op + " ? ESCAPE ?"
+	}
+	return column + " " + op + " ?"
+}
+
+func wikiSearchMatchArgs(pattern, escape string, withEscape bool, copies int) []interface{} {
+	n := copies
+	if withEscape {
+		n *= 2
+	}
+	args := make([]interface{}, 0, n)
+	for i := 0; i < copies; i++ {
+		args = append(args, pattern)
+		if withEscape {
+			args = append(args, escape)
+		}
+	}
+	return args
+}
+
+func (r *wikiPageRepository) wikiSearchMatchOp() (op string, withEscape bool) {
+	// SQLite / Lite (desktop single-binary) has no POSIX ~*; LIKE matches
+	// a literal substring. Postgres production keeps ~*.
+	if dialect.IsSQLite(r.db) {
+		return "LIKE", true
+	}
+	return "~*", false
+}
+
+// SearchAcross searches wiki pages in the given knowledge bases with the
+// same field-priority rank as the single-KB Search path, then truncates
+// to a global top-N. SQLite / Lite uses LIKE with an explicit ESCAPE;
+// Postgres uses POSIX ~*.
+func (r *wikiPageRepository) SearchAcross(
+	ctx context.Context, kbIDs []string, query string, limit int,
+) ([]*types.WikiPage, error) {
+	if len(kbIDs) == 0 {
+		return nil, nil
+	}
 	if limit <= 0 {
 		limit = 10
 	}
@@ -1012,22 +1758,31 @@ func (r *wikiPageRepository) Search(ctx context.Context, kbID string, query stri
 		limit = 50
 	}
 
-	// CASE expression is evaluated per-row during SELECT; we order by the
-	// alias so the DB only computes the rank once. Parameterized four
-	// times with the same regex to avoid coupling to GORM's positional
-	// arg rewriting quirks.
+	op, withEscape := r.wikiSearchMatchOp()
+	pattern := query
+	if withEscape {
+		pattern = "%" + escapeLikePattern(query) + "%"
+	}
+	pred := func(column string) string {
+		return wikiSearchPredicate(column, op, withEscape)
+	}
 	rankExpr := "CASE " +
-		"WHEN title ~* ? THEN 4 " +
-		"WHEN slug ~* ? THEN 3 " +
-		"WHEN summary ~* ? THEN 2 " +
-		"WHEN content ~* ? THEN 1 " +
+		"WHEN " + pred("title") + " THEN 4 " +
+		"WHEN " + pred("slug") + " THEN 3 " +
+		"WHEN " + pred("summary") + " THEN 2 " +
+		"WHEN " + pred("content") + " THEN 1 " +
 		"ELSE 0 END AS match_rank"
+	matchClause := "(" + pred("title") + " OR " + pred("content") +
+		" OR " + pred("summary") + " OR " + pred("slug") + ")"
+	matchArgs := wikiSearchMatchArgs(pattern, likeEscapeChar, withEscape, 4)
+	whereArgs := make([]interface{}, 0, 1+len(matchArgs))
+	whereArgs = append(whereArgs, kbIDs)
+	whereArgs = append(whereArgs, matchArgs...)
 
 	var pages []*types.WikiPage
 	if err := r.db.WithContext(ctx).
-		Select("*, "+rankExpr, query, query, query, query).
-		Where("knowledge_base_id = ? AND (title ~* ? OR content ~* ? OR summary ~* ? OR slug ~* ?)",
-			kbID, query, query, query, query).
+		Select("*, "+rankExpr, matchArgs...).
+		Where("knowledge_base_id IN ? AND "+matchClause, whereArgs...).
 		Where("status != ?", "archived").
 		Order("match_rank DESC, updated_at DESC").
 		Limit(limit).
@@ -1047,7 +1802,7 @@ func (r *wikiPageRepository) CountByType(ctx context.Context, kbID string) (map[
 	if err := r.db.WithContext(ctx).
 		Model(&types.WikiPage{}).
 		Select("page_type, count(*) as count").
-		Where("knowledge_base_id = ?", kbID).
+		Where("knowledge_base_id = ? AND status <> ?", kbID, types.WikiPageStatusArchived).
 		Group("page_type").
 		Scan(&results).Error; err != nil {
 		return nil, err
@@ -1065,10 +1820,10 @@ func (r *wikiPageRepository) CountOrphans(ctx context.Context, kbID string) (int
 	var count int64
 	if err := r.db.WithContext(ctx).
 		Model(&types.WikiPage{}).
-		Where("knowledge_base_id = ?", kbID).
+		Where("knowledge_base_id = ? AND status <> ?", kbID, types.WikiPageStatusArchived).
 		Where(r.wikiEmptyInLinksPredicate()).
-		// Exclude index and log pages as they are naturally root pages
-		Where("page_type NOT IN ?", []string{types.WikiPageTypeIndex, types.WikiPageTypeLog}).
+		// Exclude the index page because it is naturally a root page.
+		Where("page_type <> ?", types.WikiPageTypeIndex).
 		Count(&count).Error; err != nil {
 		return 0, err
 	}
@@ -1095,8 +1850,17 @@ func (r *wikiPageRepository) ListIssues(ctx context.Context, kbID string, slug s
 	return issues, nil
 }
 
-func (r *wikiPageRepository) UpdateIssueStatus(ctx context.Context, issueID string, status string) error {
-	return r.db.WithContext(ctx).Model(&types.WikiPageIssue{}).
-		Where("id = ?", issueID).
-		Update("status", status).Error
+func (r *wikiPageRepository) UpdateIssueStatus(ctx context.Context, kbID string, issueID string, status string) error {
+	// Scoped to the knowledge base the caller was authorized for: issue IDs are
+	// listed to readers, so an ID alone must not reach another KB's issue.
+	result := r.db.WithContext(ctx).Model(&types.WikiPageIssue{}).
+		Where("id = ? AND knowledge_base_id = ?", issueID, kbID).
+		Update("status", status)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return ErrWikiIssueNotFound
+	}
+	return nil
 }

@@ -11,9 +11,10 @@ import (
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/logger"
-	"github.com/Tencent/WeKnora/internal/models/provider"
-	secutils "github.com/Tencent/WeKnora/internal/utils"
-	openai "github.com/sashabaranov/go-openai"
+	"github.com/Tencent/WeKnora/internal/models/api"
+	"github.com/Tencent/WeKnora/internal/models/chat"
+	"github.com/Tencent/WeKnora/internal/models/imageprep"
+	"github.com/Tencent/WeKnora/internal/types"
 )
 
 const (
@@ -22,8 +23,12 @@ const (
 	// over a minute on slow endpoints, so this is intentionally generous and
 	// can be raised further via VLM_HTTP_TIMEOUT_SECONDS.
 	defaultTimeout = 180 * time.Second
+	// defaultMaxToks is the fallback completion budget for a single VLM
+	// request. Reasoning vision models spend part of it on hidden thinking
+	// tokens, so a dense scanned page can stop at finish_reason=length; raise
+	// it via VLM_MAX_TOKENS.
 	defaultMaxToks = 5000
-	defaultTemp    = float32(0.1)
+	defaultTemp    = 0.1
 )
 
 // vlmHTTPTimeout returns the HTTP client timeout for VLM requests, read from
@@ -38,13 +43,29 @@ func vlmHTTPTimeout() time.Duration {
 	return defaultTimeout
 }
 
-// RemoteAPIVLM implements VLM via an OpenAI-compatible chat completions API.
+// MaxTokens returns the completion budget for a single VLM request, read
+// from the VLM_MAX_TOKENS env var when set (and positive), falling back to
+// defaultMaxToks otherwise. The budget covers thinking tokens as well, so a
+// reasoning vision model can exhaust the default on a dense page and fail OCR
+// with finish_reason=length; this makes the cap adjustable without a rebuild.
+func MaxTokens() int {
+	if v := strings.TrimSpace(os.Getenv("VLM_MAX_TOKENS")); v != "" {
+		if tokens, err := strconv.Atoi(v); err == nil && tokens > 0 {
+			return tokens
+		}
+	}
+	return defaultMaxToks
+}
+
+// RemoteAPIVLM implements VLM on top of the catalog-driven chat client: a
+// vision call is a chat call whose user turn carries images, so the vendor
+// dialect (max_tokens field, sampling restrictions, protocol) is resolved
+// exactly like it is for chat models.
 type RemoteAPIVLM struct {
 	modelName   string
 	modelID     string
-	client      *openai.Client
-	baseURL     string
-	temperature float32
+	chat        chat.Chat
+	temperature float64
 }
 
 // NewRemoteAPIVLM creates a remote-API backed VLM instance.
@@ -53,114 +74,130 @@ func NewRemoteAPIVLM(config *Config) (*RemoteAPIVLM, error) {
 		return nil, err
 	}
 
-	providerName := provider.ProviderName(config.Provider)
-	if providerName == "" {
-		providerName = provider.DetectProvider(config.BaseURL)
-	}
-
-	var apiCfg openai.ClientConfig
-	if providerName == provider.ProviderAzureOpenAI {
-		apiCfg = openai.DefaultAzureConfig(config.APIKey, config.BaseURL)
-		apiCfg.AzureModelMapperFunc = func(model string) string {
-			return model
-		}
-		if config.Extra != nil {
-			if v, ok := config.Extra["api_version"]; ok {
-				if vs, ok := v.(string); ok && vs != "" {
-					apiCfg.APIVersion = vs
-				}
-			}
-		}
-	} else {
-		apiCfg = openai.DefaultConfig(config.APIKey)
-		if config.BaseURL != "" {
-			apiCfg.BaseURL = config.BaseURL
+	temp := float64(defaultTemp)
+	extra := make(map[string]string, len(config.Extra))
+	for k, v := range config.Extra {
+		if s, ok := v.(string); ok {
+			extra[k] = s
 		}
 	}
-	httpClient := newVLMHTTPClient(vlmHTTPTimeout())
-
-	// 注入用户自定义 HTTP header（类似 OpenAI Python SDK 的 extra_headers）
-	if len(config.CustomHeaders) > 0 {
-		apiCfg.HTTPClient = secutils.WrapHTTPClientWithHeaders(httpClient, config.CustomHeaders)
-	} else {
-		apiCfg.HTTPClient = httpClient
-	}
-
-	temp := defaultTemp
-	if config.Extra != nil {
-		if v, ok := config.Extra["temperature"]; ok {
-			if vs, ok := v.(string); ok {
-				if f, err := strconv.ParseFloat(vs, 32); err == nil {
-					temp = float32(f)
-				}
-			}
+	if raw, ok := extra["temperature"]; ok {
+		if f, err := strconv.ParseFloat(raw, 64); err == nil {
+			temp = f
 		}
 	}
 
+	client, err := chat.NewRemoteChat(&chat.ChatConfig{
+		Source:        types.ModelSourceRemote,
+		ModelType:     types.ModelTypeVLLM,
+		BaseURL:       config.BaseURL,
+		ModelName:     config.ModelName,
+		APIKey:        config.APIKey,
+		ModelID:       config.ModelID,
+		Provider:      config.Provider,
+		ExtraConfig:   extra,
+		CustomHeaders: config.CustomHeaders,
+		AppID:         config.AppID,
+		AppSecret:     config.AppSecret,
+		Spec:          config.Spec,
+	})
+	if err != nil {
+		return nil, err
+	}
 	return &RemoteAPIVLM{
 		modelName:   config.ModelName,
 		modelID:     config.ModelID,
-		client:      openai.NewClientWithConfig(apiCfg),
-		baseURL:     config.BaseURL,
+		chat:        client,
 		temperature: temp,
 	}, nil
 }
 
-// Predict sends an image with a text prompt to the OpenAI-compatible API.
-func (v *RemoteAPIVLM) Predict(ctx context.Context, imgBytesList [][]byte, prompt string) (string, error) {
-	var parts []openai.ChatMessagePart
-
-	// Add text prompt first
-	parts = append(parts, openai.ChatMessagePart{
-		Type: openai.ChatMessagePartTypeText,
-		Text: prompt,
-	})
-
-	// Add images
-	for _, imgBytes := range imgBytesList {
-		if len(imgBytes) > 0 {
-			mimeType := detectImageMIME(imgBytes)
-			b64 := base64.StdEncoding.EncodeToString(imgBytes)
-			dataURI := fmt.Sprintf("data:%s;base64,%s", mimeType, b64)
-			parts = append(parts, openai.ChatMessagePart{
-				Type: openai.ChatMessagePartTypeImageURL,
-				ImageURL: &openai.ChatMessageImageURL{
-					URL:    dataURI,
-					Detail: openai.ImageURLDetailAuto,
-				},
-			})
+// OutputLimit resolves the generation cap of a vision request, including
+// protocol-specific adjustments for thinking.
+func OutputLimit(v VLM, opts *PredictOptions) int {
+	for {
+		switch client := v.(type) {
+		case *concurrencyVLM:
+			v = client.inner
+		case *langfuseVLM:
+			v = client.inner
+		case *debugVLM:
+			v = client.inner
+		case *RemoteAPIVLM:
+			if output := chat.OutputLimit(client.chat, client.options(opts)); output > 0 {
+				return output
+			}
+			return MaxTokens()
+		default:
+			return MaxTokens()
 		}
 	}
+}
 
-	req := openai.ChatCompletionRequest{
-		Model: v.modelName,
-		Messages: []openai.ChatCompletionMessage{
-			{
-				Role:         openai.ChatMessageRoleUser,
-				MultiContent: parts,
-			},
-		},
-		MaxTokens:   defaultMaxToks,
-		Temperature: v.temperature,
+func (v *RemoteAPIVLM) options(opts *PredictOptions) *chat.ChatOptions {
+	o := &chat.ChatOptions{Temperature: v.temperature, MaxTokens: MaxTokens()}
+	if opts != nil {
+		o.Thinking = opts.Thinking
 	}
+	return o
+}
 
+// Predict sends images with a text prompt through the chat client.
+func (v *RemoteAPIVLM) Predict(ctx context.Context, imgBytesList [][]byte, prompt string) (string, error) {
+	return v.PredictWithOptions(ctx, imgBytesList, prompt, nil)
+}
+
+// PredictWithOptions sends the same request, carrying a per-call thinking
+// switch into the chat client. The switch rides on Options.Thinking, which the
+// protocol layer turns into whatever key this vendor uses, so a model that only
+// understands chat_template_kwargs still gets that spelling rather than a
+// bare enable_thinking the server would ignore.
+func (v *RemoteAPIVLM) PredictWithOptions(
+	ctx context.Context, imgBytesList [][]byte, prompt string, opts *PredictOptions,
+) (string, error) {
+	parts := []chat.MessageContentPart{{Type: "text", Text: prompt}}
 	totalImageSize := 0
-	for _, img := range imgBytesList {
-		totalImageSize += len(img)
+	for _, imgBytes := range imgBytesList {
+		if len(imgBytes) == 0 {
+			continue
+		}
+		// A grayscale, palette or CMYK image goes as RGB: a vision processor
+		// that takes three channels fails on anything else (#5528).
+		if img, err := imageprep.Prepare(imgBytes, imageprep.Limits{}); err == nil {
+			imgBytes = img.Data
+		}
+		totalImageSize += len(imgBytes)
+		dataURI := fmt.Sprintf("data:%s;base64,%s",
+			detectImageMIME(imgBytes), base64.StdEncoding.EncodeToString(imgBytes))
+		parts = append(parts, chat.MessageContentPart{
+			Type: "image_url", ImageURL: &chat.ImageURL{URL: dataURI},
+		})
 	}
-	logger.Infof(ctx, "[VLM] Calling OpenAI-compatible API, model=%s, baseURL=%s, numImages=%d, totalImageSize=%d",
-		v.modelName, v.baseURL, len(imgBytesList), totalImageSize)
+	// A connection probe can supply just a text prompt.
+	if len(imgBytesList) > 0 && totalImageSize == 0 {
+		return "", &api.RejectedError{Reason: "VLM request requires a non-empty image"}
+	}
+	logger.Infof(ctx, "[VLM] Calling chat protocol, model=%s, numImages=%d, totalImageSize=%d",
+		v.modelName, len(imgBytesList), totalImageSize)
 
-	resp, err := v.client.CreateChatCompletion(ctx, req)
+	chatOpts := v.options(opts)
+	chatOpts.RequireImageInput = totalImageSize > 0
+	ctx, cancel := context.WithTimeout(ctx, vlmHTTPTimeout())
+	defer cancel()
+	resp, err := v.chat.Chat(ctx, []chat.Message{{Role: "user", MultiContent: parts}}, chatOpts)
 	if err != nil {
-		return "", fmt.Errorf("OpenAI VLM request: %w", err)
+		return "", fmt.Errorf("VLM request: %w", err)
 	}
-	if len(resp.Choices) == 0 {
-		return "", fmt.Errorf("OpenAI VLM returned no choices")
+	content := resp.Content
+	if resp.FinishReason == "length" {
+		// Non-empty partial output is still incomplete and must not be indexed
+		// as successful OCR. Returning an error also marks the model trace failed.
+		return "", fmt.Errorf("%w at %d tokens (finish_reason=length)", ErrTruncatedCompletion, chatOpts.MaxTokens)
 	}
-
-	content := resp.Choices[0].Message.Content
-	logger.Infof(ctx, "[VLM] OpenAI response received, len=%d", len(content))
+	if opts != nil && opts.RejectTruncated && resp.FinishReason == types.FinishReasonIncomplete {
+		return "", fmt.Errorf("%w (finish_reason=%s)", ErrTruncatedCompletion, resp.FinishReason)
+	}
+	logger.Infof(ctx, "[VLM] response received, len=%d", len(content))
 	return content, nil
 }
 

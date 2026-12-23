@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/Tencent/WeKnora/internal/datasource"
+	werrors "github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -66,12 +68,19 @@ func newStreamHandler(svc *DataSourceService, ds *types.DataSource, result *type
 }
 
 // Emit routes items through the same classification as the batch loop: deleted
-// items are counted, and connector-reported failures (an item carrying only a
-// Metadata["error"]) land in result.Failed with a message — never silently lost.
+// items count into result.Deleted (the actual deletion, scoping and failure
+// counters are covered by the ProcessSync tests) and connector-reported
+// failures (an item carrying only a Metadata["error"]) land in result.Failed
+// with a message — never silently lost.
 func TestStreamHandler_EmitClassifiesDeletedAndFailed(t *testing.T) {
-	ds := &types.DataSource{ID: "ds-1", Type: types.ConnectorTypeFeishu, SyncDeletions: true}
+	ds := &types.DataSource{
+		ID: "ds-1", TenantID: 1, KnowledgeBaseID: "kb-1",
+		Type: types.ConnectorTypeFeishu, SyncDeletions: true,
+	}
 	result := &types.SyncResult{}
-	h := newStreamHandler(&DataSourceService{}, ds, result, &types.SyncLog{})
+	knowledgeRepo := &deletionLookupKnowledgeRepo{knowledge: &types.Knowledge{ID: "knowledge-gone"}}
+	knowledgeSvc := &sweepFakeKS{repo: knowledgeRepo}
+	h := newStreamHandler(&DataSourceService{knowledgeService: knowledgeSvc}, ds, result, &types.SyncLog{})
 
 	require.NoError(t, h.Emit(context.Background(), types.FetchedItem{ExternalID: "gone", IsDeleted: true}))
 	require.NoError(t, h.Emit(context.Background(), types.FetchedItem{
@@ -84,6 +93,48 @@ func TestStreamHandler_EmitClassifiesDeletedAndFailed(t *testing.T) {
 	require.Len(t, result.Errors, 1)
 	assert.Equal(t, "Broken Doc", result.Errors[0].Title)
 	assert.Contains(t, result.Errors[0].Message, "export failed")
+}
+
+func TestStreamHandlerWecomDriveOversizeKeepsSchedule(t *testing.T) {
+	h := newStreamHandler(&DataSourceService{}, &types.DataSource{Type: types.ConnectorTypeWecomDrive},
+		&types.SyncResult{}, &types.SyncLog{})
+	h.isolateItemFailures = true
+	err := h.Emit(context.Background(), types.FetchedItem{
+		ExternalID: "wecom_drive:file1", FileName: "large.pdf",
+		Metadata: map[string]string{"error": "file too large", "error_reason_code": "wecom_drive_file_too_large"},
+	})
+	require.ErrorIs(t, err, datasource.ErrItemIngestFailed, "do not advance the file fingerprint")
+	require.Equal(t, 1, h.result.Failed)
+	require.Len(t, h.result.Errors, 1)
+	require.Equal(t, "wecom_drive_file_too_large", h.result.Errors[0].Code)
+	require.NoError(t, allFetchedItemsFailedError(h.result, h.nonBlockingFailures))
+}
+
+func TestStreamHandlerWecomDriveRejectsUnacceptedFingerprints(t *testing.T) {
+	ctx := context.Background()
+	ack := newIngestAckHarness(t, true)
+	ack.ds.Type = types.ConnectorTypeWecomDrive
+	h := newStreamHandler(ack.svc, ack.ds, &types.SyncResult{}, &types.SyncLog{})
+	h.isolateItemFailures = true
+
+	require.ErrorIs(t, h.Emit(ctx, types.FetchedItem{
+		ExternalID: "download", Metadata: map[string]string{"error": "download failed"},
+	}), datasource.ErrItemIngestFailed)
+	require.ErrorIs(t, h.Emit(ctx, types.FetchedItem{
+		ExternalID: "video", FileName: "video.mp4", Content: []byte("video"),
+	}), datasource.ErrItemIngestFailed)
+	blocked := ack.connector.items[1]
+	ack.sink.failure = werrors.NewImportPrerequisiteError("configure VLM")
+	require.ErrorIs(t, h.Emit(ctx, blocked), datasource.ErrItemIngestFailed)
+	require.Equal(t, 3, h.result.Failed)
+	require.Equal(t, 2, h.nonBlockingFailures)
+	require.NoError(t, h.Emit(ctx, ack.connector.items[2]))
+	require.True(t, ack.sink.stored["last"])
+
+	ack.sink.failure = types.NewStorageQuotaExceededError()
+	var quota *types.StorageQuotaExceededError
+	require.ErrorAs(t, h.Emit(ctx, blocked), &quota)
+	require.ErrorAs(t, h.Checkpoint(ctx, ingestAckCursor(3)), &quota)
 }
 
 // A canceled context aborts the stream: Emit returns the context error so the
@@ -114,4 +165,84 @@ func TestStreamHandler_CheckpointPersistsCursor(t *testing.T) {
 
 	require.Len(t, dsRepo.updated, 1)
 	assert.NotEmpty(t, dsRepo.updated[0].LastSyncCursor, "checkpoint must persist the cursor JSON")
+}
+
+type recordingStreamConnector struct {
+	streamCalled bool
+	fullCalled   bool
+	fullCursor   *types.SyncCursor
+}
+
+func (recordingStreamConnector) Type() string { return "recording" }
+
+func (recordingStreamConnector) Validate(context.Context, *types.DataSourceConfig) error {
+	return nil
+}
+
+func (recordingStreamConnector) ListResources(
+	context.Context, *types.DataSourceConfig, string,
+) ([]types.Resource, error) {
+	return nil, nil
+}
+
+func (recordingStreamConnector) ResolveResourceAncestors(
+	context.Context, *types.DataSourceConfig, []string,
+) ([]string, error) {
+	return nil, nil
+}
+
+func (recordingStreamConnector) FetchAll(
+	context.Context, *types.DataSourceConfig, []string,
+) ([]types.FetchedItem, error) {
+	return nil, nil
+}
+
+func (recordingStreamConnector) FetchIncremental(
+	context.Context, *types.DataSourceConfig, *types.SyncCursor,
+) ([]types.FetchedItem, *types.SyncCursor, error) {
+	return nil, nil, nil
+}
+
+func (r *recordingStreamConnector) FetchStream(
+	context.Context, *types.DataSourceConfig, *types.SyncCursor, datasource.StreamHandler,
+) (*types.SyncCursor, error) {
+	r.streamCalled = true
+	return nil, nil
+}
+
+type recordingFullStreamConnector struct {
+	recordingStreamConnector
+}
+
+func (r *recordingFullStreamConnector) FetchFullStream(
+	_ context.Context, _ *types.DataSourceConfig, cursor *types.SyncCursor, _ datasource.StreamHandler,
+) (*types.SyncCursor, error) {
+	r.fullCalled = true
+	r.fullCursor = cursor
+	return cursor, nil
+}
+
+var (
+	_ datasource.StreamingConnector     = (*recordingStreamConnector)(nil)
+	_ datasource.FullStreamingConnector = (*recordingFullStreamConnector)(nil)
+)
+
+func TestStreamingFetchUsesFullStreamBaseline(t *testing.T) {
+	start := &types.SyncCursor{ConnectorCursor: map[string]interface{}{"phase": "dropped"}}
+	baseline := &types.SyncCursor{ConnectorCursor: map[string]interface{}{"phase": "stored"}}
+	cfg := &types.DataSourceConfig{}
+
+	full := &recordingFullStreamConnector{}
+	_, err := streamingFetch(context.Background(), full, cfg, true, start, baseline, nil)
+	require.NoError(t, err)
+	if !full.fullCalled || full.streamCalled || full.fullCursor != baseline {
+		t.Fatalf("full connector full=%v stream=%v cursor=%#v", full.fullCalled, full.streamCalled, full.fullCursor)
+	}
+
+	plain := &recordingStreamConnector{}
+	_, err = streamingFetch(context.Background(), plain, cfg, true, start, baseline, nil)
+	require.NoError(t, err)
+	if !plain.streamCalled {
+		t.Fatal("plain streaming connector must keep FetchStream on force-full")
+	}
 }

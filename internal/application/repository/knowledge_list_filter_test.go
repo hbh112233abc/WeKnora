@@ -23,6 +23,38 @@ func insertKnowledgeInKB(t *testing.T, db *gorm.DB, tenantID uint64, kbID, statu
 	return id
 }
 
+func TestListPaged_URLSourceIncludesDownloadedFiles(t *testing.T) {
+	db := setupKnowledgeTestDB(t)
+	repo := NewKnowledgeRepository(db)
+	require.NoError(t, db.Exec(`
+		INSERT INTO knowledges (id, tenant_id, knowledge_base_id, type, file_type, channel, title, parse_status)
+		VALUES ('page', 1, 'kb', 'url', 'html', 'web', 'Page', 'completed'),
+		       ('remote', 1, 'kb', 'file_url', 'pdf', 'web', 'Remote PDF', 'completed'),
+		       ('upload', 1, 'kb', 'file', 'pdf', 'web', 'Uploaded PDF', 'completed')
+	`).Error)
+
+	for _, tc := range []struct {
+		filter types.KnowledgeListFilter
+		want   []string
+	}{
+		{types.KnowledgeListFilter{Source: "url"}, []string{"page", "remote"}},
+		{types.KnowledgeListFilter{Source: "url", FileType: "pdf"}, []string{"remote"}},
+		{types.KnowledgeListFilter{FileType: "url"}, []string{"page"}},
+		{types.KnowledgeListFilter{Source: "web"}, []string{"page", "remote", "upload"}},
+	} {
+		rows, total, err := repo.ListPagedKnowledgeByKnowledgeBaseID(
+			context.Background(), 1, "kb", &types.Pagination{Page: 1, PageSize: 10}, tc.filter,
+		)
+		require.NoError(t, err)
+		var ids []string
+		for _, row := range rows {
+			ids = append(ids, row.ID)
+		}
+		assert.ElementsMatch(t, tc.want, ids, "filter: %+v", tc.filter)
+		assert.Equal(t, int64(len(tc.want)), total, "filter: %+v", tc.filter)
+	}
+}
+
 // TestListPaged_ExcludesDeletingByDefault documents the fix for issue #2192:
 // a knowledge row that is mid-deletion (parse_status = 'deleting') must not
 // appear in the default document list, otherwise a successful async delete
@@ -66,4 +98,36 @@ func TestListPaged_ExcludesDeletingByDefault(t *testing.T) {
 	require.Len(t, rows, 1)
 	assert.Equal(t, deletingID, rows[0].ID)
 	assert.Equal(t, int64(1), total)
+}
+
+// The deletion UI must use the exact-ID batch endpoint: a row missing from
+// the default list may only be hidden while cleanup is still in progress.
+func TestGetKnowledgeBatch_TracksDeletionUntilSoftDelete(t *testing.T) {
+	db := setupKnowledgeTestDB(t)
+	repo := NewKnowledgeRepository(db).(*knowledgeRepository)
+	ctx := context.Background()
+	kbID := uuid.New().String()
+	id := insertKnowledgeInKB(t, db, 1, kbID, types.ParseStatusDeleting)
+	otherTenantID := insertKnowledgeInKB(t, db, 2, kbID, types.ParseStatusDeleting)
+
+	rows, err := repo.GetKnowledgeBatch(ctx, 1, []string{id, otherTenantID})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, id, rows[0].ID)
+	assert.Equal(t, types.ParseStatusDeleting, rows[0].ParseStatus)
+
+	updated, err := repo.UpdateActiveDeletingKnowledgeColumns(ctx, 1, kbID, id, map[string]interface{}{
+		"parse_status": types.ParseStatusFailed,
+	})
+	require.NoError(t, err)
+	require.True(t, updated)
+	rows, err = repo.GetKnowledgeBatch(ctx, 1, []string{id})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, types.ParseStatusFailed, rows[0].ParseStatus)
+
+	require.NoError(t, repo.DeleteKnowledgeList(ctx, 1, []string{id}))
+	rows, err = repo.GetKnowledgeBatch(ctx, 1, []string{id})
+	require.NoError(t, err)
+	assert.Empty(t, rows)
 }

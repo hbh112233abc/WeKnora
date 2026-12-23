@@ -167,7 +167,9 @@ func TestConfig_FeedURLList_SplitsAndDedupes(t *testing.T) {
 }
 
 func TestConfig_ParseHeaders(t *testing.T) {
-	cfg := &Config{AuthHeaders: "Authorization: Bearer x\nX-Foo:  bar \nbroken-line\n: noname"}
+	cfg := &Config{
+		AuthHeaders: "authorization: Bearer old\nAuthorization: Bearer x\nx-foo:  bar \nbroken-line\n: noname",
+	}
 	got := cfg.parseHeaders()
 	if got["Authorization"] != "Bearer x" {
 		t.Errorf("Authorization = %q", got["Authorization"])
@@ -218,7 +220,7 @@ func TestConnector_Validate_PrivateFeedWithHeader(t *testing.T) {
 	}
 	// With the header → success.
 	if err := NewConnector().Validate(
-		context.Background(), makeConfig(f.feedURL(), "X-Test-Auth: secret"),
+		context.Background(), makeConfig(f.feedURL(), "X-Test-Auth: stale\nx-test-auth: secret"),
 	); err != nil {
 		t.Fatalf("Validate with header error: %v", err)
 	}
@@ -411,5 +413,30 @@ func TestConnector_ResolveResourceAncestors_Empty(t *testing.T) {
 	}
 	if len(got) != 0 {
 		t.Fatalf("expected empty ancestors, got %v", got)
+	}
+}
+
+func TestResolveItem_FileNamePolicy(t *testing.T) {
+	for _, tt := range []struct{ name, title, want string }{
+		{"empty", "", "untitled.md"},
+		{"blank", " \n\t\u2003", "untitled.md"},
+		{"line breaks and punctuation", "\u2003 A\nB\rC\tD/E \u2003", "A B C D_E.md"},
+		{"existing extension", "Title.md", "Title.md.md"},
+		{"long title", strings.Repeat("测", 100), strings.Repeat("测", 66) + ".md"},
+		{"space at truncation boundary", strings.Repeat("a", 199) + "\nmore", strings.Repeat("a", 199) + " .md"},
+		{"other controls retained", "a\x01b", "a\x01b.md"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			result := NewConnector().resolveItem(
+				context.Background(), nil, &gofeed.Feed{}, &gofeed.Item{Title: tt.title},
+				"https://example.com/feed", "id", "<p>content</p>",
+			)
+			if result.item.FileName != tt.want {
+				t.Fatalf("FileName = %q, want %q", result.item.FileName, tt.want)
+			}
+			if strings.TrimSpace(tt.title) != "" && result.item.Title != tt.title {
+				t.Fatalf("source title changed: %q", result.item.Title)
+			}
+		})
 	}
 }
