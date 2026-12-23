@@ -344,15 +344,21 @@ func RegisterIMChannelRoutes(r *gin.RouterGroup, imHandler *handler.IMHandler, g
 	}
 }
 
-// embedChannelIDFromPath extracts the channel id from an /embed/:channelID path.
+// embedChannelIDFromPath 从 /embed/:channelID 或 /embed/graph/:channelID 路径中提取渠道 ID。
 func embedChannelIDFromPath(path string) string {
 	const prefix = "/embed/"
 	if !strings.HasPrefix(path, prefix) {
 		return ""
 	}
-	rest := strings.TrimSuffix(strings.TrimPrefix(path, prefix), "/")
-	// Never authorize the first segment of a path that the browser/API can
-	// normalize to a different channel (including encoded slashes or dot paths).
+	rest := strings.TrimPrefix(path, prefix)
+	// 知识图谱嵌入页路径为 /embed/graph/:channelID
+	if strings.HasPrefix(rest, "graph/") {
+		rest = strings.TrimPrefix(rest, "graph/")
+	} else if rest == "graph" {
+		return ""
+	}
+	rest = strings.TrimSuffix(rest, "/")
+	// 绝不授权浏览器/API 可能规范化成其它渠道的路径（含编码斜杠或点路径）
 	if rest == "" || rest == "." || rest == ".." ||
 		strings.TrimSpace(rest) != rest || strings.ContainsAny(rest, "/\\%?#") {
 		return ""
