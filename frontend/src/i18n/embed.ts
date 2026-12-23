@@ -132,14 +132,22 @@ export async function loadEmbedLocaleMessages(rawLocale: string): Promise<EmbedL
     WIKI_AGENT_LOADERS[target](),
   ])
     .then(([mod, knowledgeMod, agentMod]) => {
-      const knowledgeEditor = (knowledgeMod.default as Record<string, unknown>).knowledgeEditor
+      const mainKnowledgeEditor = (knowledgeMod.default as Record<string, unknown>)
+        .knowledgeEditor as Record<string, unknown> | undefined
+      const embedKnowledgeEditor = (mod.default as Record<string, unknown>)
+        .knowledgeEditor as Record<string, unknown> | undefined
       const assistant = (agentMod.default as Record<string, unknown>).assistant
+      // 按 wikiBrowser 层级深合并：保留主应用完整文案，embed 包同名键优先
       const merged: Record<string, unknown> = {
         ...mod.default,
         ...(assistant ? { assistant } : {}),
         knowledgeEditor: {
-          ...(knowledgeEditor as Record<string, unknown> | undefined),
-          ...(mod.default.knowledgeEditor as Record<string, unknown> | undefined),
+          ...mainKnowledgeEditor,
+          ...embedKnowledgeEditor,
+          wikiBrowser: {
+            ...(mainKnowledgeEditor?.wikiBrowser as Record<string, unknown> | undefined),
+            ...(embedKnowledgeEditor?.wikiBrowser as Record<string, unknown> | undefined),
+          },
         },
       }
       i18n.global.setLocaleMessage(target, merged as never)
