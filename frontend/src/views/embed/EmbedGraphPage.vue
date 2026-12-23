@@ -21,9 +21,10 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, defineAsyncComponent, getCurrentInstance, onMounted, onUnmounted } from 'vue'
 import { useRoute } from 'vue-router'
-import WikiBrowser from '@/views/knowledge/wiki/WikiBrowser.vue'
+import TDesign from 'tdesign-vue-next'
+import '@/assets/theme/tdesign-overrides.less'
 import {
   getEmbedConfig,
   onEmbedHostToken,
@@ -34,6 +35,13 @@ import {
 } from '@/api/embed'
 import type { EmbedChannelPublicConfig } from '@/api/embed'
 import type { WikiGraphQueryParams } from '@/api/wiki'
+
+const app = getCurrentInstance()?.appContext.app
+// 图谱页复用了完整的 WikiBrowser，按需注册完整 TDesign 组件与图标，避免裸标签渲染
+const WikiBrowser = defineAsyncComponent(async () => {
+  app?.use(TDesign)
+  return import('@/views/knowledge/wiki/WikiBrowser.vue')
+})
 
 const route = useRoute()
 const channelId = computed(() => route.params.channelId as string)

@@ -26,6 +26,26 @@ const EMBED_LOCALE_LOADERS: Record<EmbedLocale, () => Promise<EmbedLocaleModule>
   'ru-RU': () => import('./locales/embed/ru-RU.ts'),
 }
 
+// 嵌入图谱页复用了完整 WikiBrowser 与助手按钮组件，
+// 需要补齐主应用中 knowledgeEditor / assistant 的文案，避免显示原始 i18n 键。
+const WIKI_KNOWLEDGE_LOADERS: Record<EmbedLocale, () => Promise<EmbedLocaleModule>> = {
+  'zh-CN': () => import('./locales/zh-CN/knowledge.ts'),
+  'zh-TW': () => import('./locales/zh-TW/knowledge.ts'),
+  'en-US': () => import('./locales/en-US/knowledge.ts'),
+  'ko-KR': () => import('./locales/ko-KR/knowledge.ts'),
+  'ja-JP': () => import('./locales/ja-JP/knowledge.ts'),
+  'ru-RU': () => import('./locales/ru-RU/knowledge.ts'),
+}
+
+const WIKI_AGENT_LOADERS: Record<EmbedLocale, () => Promise<EmbedLocaleModule>> = {
+  'zh-CN': () => import('./locales/zh-CN/agent.ts'),
+  'zh-TW': () => import('./locales/zh-TW/agent.ts'),
+  'en-US': () => import('./locales/en-US/agent.ts'),
+  'ko-KR': () => import('./locales/ko-KR/agent.ts'),
+  'ja-JP': () => import('./locales/ja-JP/agent.ts'),
+  'ru-RU': () => import('./locales/ru-RU/agent.ts'),
+}
+
 export function normalizeEmbedLocale(raw?: string | null): EmbedLocale {
   const value = (raw || '').trim()
   if ((SUPPORTED_LOCALES as readonly string[]).includes(value)) {
@@ -106,10 +126,24 @@ export async function loadEmbedLocaleMessages(rawLocale: string): Promise<EmbedL
   if (existing) {
     return existing
   }
-  const task = EMBED_LOCALE_LOADERS[target]()
-    .then((mod) => {
-      i18n.global.setLocaleMessage(target, mod.default as never)
-      seedEmbedLocaleMessages({ [target]: mod.default })
+  const task = Promise.all([
+    EMBED_LOCALE_LOADERS[target](),
+    WIKI_KNOWLEDGE_LOADERS[target](),
+    WIKI_AGENT_LOADERS[target](),
+  ])
+    .then(([mod, knowledgeMod, agentMod]) => {
+      const knowledgeEditor = (knowledgeMod.default as Record<string, unknown>).knowledgeEditor
+      const assistant = (agentMod.default as Record<string, unknown>).assistant
+      const merged: Record<string, unknown> = {
+        ...mod.default,
+        ...(assistant ? { assistant } : {}),
+        knowledgeEditor: {
+          ...(knowledgeEditor as Record<string, unknown> | undefined),
+          ...(mod.default.knowledgeEditor as Record<string, unknown> | undefined),
+        },
+      }
+      i18n.global.setLocaleMessage(target, merged as never)
+      seedEmbedLocaleMessages({ [target]: merged })
       loadedEmbedLocales.add(target)
       return target
     })
